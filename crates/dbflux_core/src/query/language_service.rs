@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use crate::QueryLanguage;
+use crate::query::sql_format::{SqlFormatDialect, format_sql, format_sql_text};
 use dbflux_policy::ExecutionClassification;
 use tree_sitter::{Node, Parser};
 
@@ -165,6 +166,8 @@ pub enum DangerousQueryKind {
     Alter,
     /// Multi-statement script containing at least one dangerous query.
     Script,
+    /// Multi-statement script that requires admin-level confirmation (e.g. `runCommand`).
+    AdminScript,
 
     // MongoDB patterns
     /// deleteMany with empty or missing filter ({} or no arguments)
@@ -204,6 +207,9 @@ impl DangerousQueryKind {
             Self::Drop => "DROP will permanently remove the object",
             Self::Alter => "ALTER will modify the structure",
             Self::Script => "This script contains potentially destructive statements",
+            Self::AdminScript => {
+                "This script contains admin commands and requires admin-level confirmation"
+            }
             Self::MongoDeleteMany => "deleteMany with empty filter will delete all documents",
             Self::MongoUpdateMany => "updateMany with empty filter will update all documents",
             Self::MongoDropCollection => "drop() will permanently remove the collection",
@@ -298,7 +304,8 @@ pub fn classify_query_for_language(
 /// Classify a query's execution impact, optionally delegating driver-owned
 /// languages to the driver's own [`LanguageService`].
 ///
-/// `Sql` and `RedisCommands` have a shared heuristic in core and are
+/// `Sql` has a shared heuristic in core; a `service` that rates the text itself
+/// (the SQL Server driver) can only raise that rating. `RedisCommands` is
 /// classified directly from the language, ignoring `service`. `MongoQuery`
 /// consults `service.classify_execution` first — this is how a mongosh-style
 /// script's dispatch-boundary classification (computed method names, ops
@@ -320,7 +327,16 @@ pub fn classify_query_for_language_with_service(
     service: Option<&dyn LanguageService>,
 ) -> ExecutionClassification {
     match query_language {
-        QueryLanguage::Sql => classify_sql_execution(query),
+        // The shared heuristic is the floor. A dialect whose service rates the
+        // text itself (T-SQL) can only raise it, so a driver cannot weaken the
+        // shared rules.
+        QueryLanguage::Sql => {
+            let shared = classify_sql_execution(query);
+
+            service
+                .and_then(|service| service.classify_execution(query))
+                .map_or(shared, |rated| rated.max(shared))
+        }
 
         // These languages are fixed (non-`Custom`) variants, but like `Custom`
         // they are driver-owned dialects with no shared heuristic in core. A
@@ -512,6 +528,19 @@ pub trait LanguageService: Send + Sync {
     ) -> Vec<CodeAction> {
         Vec::new()
     }
+
+    /// Whether [`Self::format`] can reformat text in this language. The
+    /// editor enables its Format command from this, never from a driver id.
+    fn can_format(&self) -> bool {
+        false
+    }
+
+    /// Reformats `text`, or returns `None` when the service has no
+    /// formatter or `text` is blank. Already formatted text comes back
+    /// unchanged.
+    fn format(&self, _text: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Default SQL language service that handles standard SQL dangerous-query detection.
@@ -540,6 +569,14 @@ impl LanguageService for SqlLanguageService {
         schema: &dyn SchemaColumns,
     ) -> Vec<CodeAction> {
         sql_code_actions(query, offset, schema)
+    }
+
+    fn can_format(&self) -> bool {
+        true
+    }
+
+    fn format(&self, text: &str) -> Option<String> {
+        format_sql_text(text, SqlFormatDialect::Generic)
     }
 }
 
@@ -777,13 +814,7 @@ fn format_statement_action(statement: &str, range: std::ops::Range<usize>) -> Op
         return None;
     }
 
-    let options = sqlformat::FormatOptions {
-        indent: sqlformat::Indent::Spaces(2),
-        uppercase: Some(true),
-        ..sqlformat::FormatOptions::default()
-    };
-
-    let formatted = sqlformat::format(statement, &sqlformat::QueryParams::None, &options);
+    let formatted = format_sql(statement, SqlFormatDialect::Generic);
 
     if formatted.trim() == statement.trim() {
         return None;
@@ -986,19 +1017,24 @@ fn mask_unparsed_clauses(query: &str) -> Cow<'_, str> {
 
         let starts_word = index == 0 || !is_identifier_byte(bytes[index - 1]);
 
-        if let Some(end) = starts_word
-            .then(|| on_commit_clause_end(bytes, index))
-            .flatten()
-        {
+        let blanked_range = starts_word
+            .then(|| {
+                on_commit_clause_end(bytes, index)
+                    .map(|end| index..end)
+                    .or_else(|| on_conflict_target_range(bytes, index))
+            })
+            .flatten();
+
+        if let Some(range) = blanked_range {
             let buffer = masked.get_or_insert_with(|| bytes.to_vec());
 
-            for byte in &mut buffer[index..end] {
+            for byte in &mut buffer[range.clone()] {
                 if *byte != b'\n' && *byte != b'\r' {
                     *byte = b' ';
                 }
             }
 
-            index = end;
+            index = range.end;
             continue;
         }
 
@@ -1031,6 +1067,61 @@ fn on_commit_clause_end(bytes: &[u8], start: usize) -> Option<usize> {
     ON_COMMIT_ACTIONS
         .iter()
         .find_map(|action| match_words(bytes, action_start, action))
+}
+
+/// Returns the conflict target of an `ON CONFLICT <target> DO` clause starting
+/// at `start`: the column list, index expression, index predicate or
+/// `ON CONSTRAINT name` between `CONFLICT` and `DO`. The grammar only accepts
+/// `ON CONFLICT DO ...`, so the target is blanked out. A clause without a
+/// top-level `DO` before the statement ends is left alone so the grammar still
+/// reports it.
+fn on_conflict_target_range(bytes: &[u8], start: usize) -> Option<std::ops::Range<usize>> {
+    let after_conflict = match_words(bytes, start, &["ON", "CONFLICT"])?;
+    let target_start = skip_whitespace_and_comments(bytes, after_conflict);
+
+    // PostgreSQL accepts only a parenthesized index target or `ON CONSTRAINT
+    // name` here; anything else stays visible so the grammar reports it.
+    if bytes.get(target_start) != Some(&b'(')
+        && match_words(bytes, target_start, &["ON", "CONSTRAINT"]).is_none()
+    {
+        return None;
+    }
+
+    let mut index = after_conflict;
+    let mut depth = 0usize;
+
+    while let Some(&byte) = bytes.get(index) {
+        match (byte, bytes.get(index + 1)) {
+            (quote @ (b'\'' | b'"'), _) => {
+                index = skip_quoted(bytes, index, quote);
+                continue;
+            }
+            (b'-', Some(b'-')) | (b'/', Some(b'*')) => {
+                index = skip_whitespace_and_comments(bytes, index);
+                continue;
+            }
+            (b'(', _) => depth += 1,
+            (b')', _) => depth = depth.checked_sub(1)?,
+            (b';', _) => return None,
+            _ => {}
+        }
+
+        let starts_word = !bytes
+            .get(index.wrapping_sub(1))
+            .is_some_and(|previous| is_identifier_byte(*previous));
+
+        if depth == 0 && starts_word && match_words(bytes, index, &["DO"]).is_some() {
+            return bytes
+                .get(after_conflict..index)?
+                .iter()
+                .any(|byte| !byte.is_ascii_whitespace())
+                .then_some(after_conflict..index);
+        }
+
+        index += 1;
+    }
+
+    None
 }
 
 /// Returns where `ALL` starts in a `GROUP BY ALL` starting at `start` when
@@ -1103,8 +1194,15 @@ fn skip_whitespace_and_comments(bytes: &[u8], start: usize) -> usize {
 }
 
 /// Returns the position after the quoted run opened at `start`. A doubled
-/// quote is an escaped quote; an unterminated run extends to the end.
+/// quote is an escaped quote; an unterminated run extends to the end. In a
+/// PostgreSQL escape string (`E'...'`) a backslash also escapes the next
+/// byte, so `\'` does not close it; in a standard string a backslash is an
+/// ordinary character.
 fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    if quote == b'\'' && is_escape_string_prefix(bytes, start) {
+        return skip_escape_string(bytes, start);
+    }
+
     let mut index = start + 1;
 
     while let Some(offset) = bytes
@@ -1119,6 +1217,37 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
         }
 
         return closing + 1;
+    }
+
+    bytes.len()
+}
+
+/// Whether the quote at `quote_index` opens an escape string: it follows an
+/// `E` or `e` that does not end a longer identifier.
+fn is_escape_string_prefix(bytes: &[u8], quote_index: usize) -> bool {
+    let Some(prefix_index) = quote_index.checked_sub(1) else {
+        return false;
+    };
+
+    bytes
+        .get(prefix_index)
+        .is_some_and(|prefix| matches!(prefix, b'E' | b'e'))
+        && !prefix_index
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_some_and(|before| is_identifier_byte(*before))
+}
+
+fn skip_escape_string(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 1;
+
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'\\' => index += 2,
+            b'\'' if bytes.get(index + 1) == Some(&b'\'') => index += 2,
+            b'\'' => return index + 1,
+            _ => index += 1,
+        }
     }
 
     bytes.len()
@@ -1841,6 +1970,7 @@ mod tests {
         assert!(!DangerousQueryKind::Drop.message().is_empty());
         assert!(!DangerousQueryKind::Alter.message().is_empty());
         assert!(!DangerousQueryKind::Script.message().is_empty());
+        assert!(!DangerousQueryKind::AdminScript.message().is_empty());
         assert!(!DangerousQueryKind::MongoDeleteMany.message().is_empty());
         assert!(!DangerousQueryKind::MongoUpdateMany.message().is_empty());
         assert!(!DangerousQueryKind::MongoDropCollection.message().is_empty());
@@ -1950,6 +2080,103 @@ mod tests {
             "SELECT 1 -- on commit drop",
             "SELECT 1 /* on commit drop */",
             "SELECT session_on commit_drop FROM users",
+        ];
+
+        for query in queries {
+            assert!(
+                matches!(mask_unparsed_clauses(query), Cow::Borrowed(_)),
+                "{query:?} was masked"
+            );
+        }
+    }
+
+    #[test]
+    fn postgres_on_conflict_targets_have_no_diagnostics() {
+        let queries = [
+            "INSERT INTO commercial_plan (commercial_plan_id, plan_product_name, tea_rate, cft_rate, is_active, process_id, loaded_at)\nVALUES ('PLAN-1', 'Plan', 10.5000, NULL, true, 'manual_qa', NOW())\nON CONFLICT (commercial_plan_id) DO NOTHING;",
+            "INSERT INTO t (a, b) VALUES (1, 2) ON CONFLICT (a, b) DO NOTHING;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) DO UPDATE SET a = EXCLUDED.a;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (lower(a)) DO NOTHING;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) WHERE a > 0 DO NOTHING;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING;",
+            "insert into t (a) values (1)\non conflict\n  (a)\ndo nothing;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING;",
+        ];
+
+        for query in queries {
+            let diagnostics = sql_editor_diagnostics(query);
+            assert!(diagnostics.is_empty(), "{query:?} produced {diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn on_conflict_without_an_action_is_still_reported() {
+        let diagnostics = sql_editor_diagnostics("INSERT INTO t (a) VALUES (1) ON CONFLICT (a);");
+        assert!(!diagnostics.is_empty());
+    }
+
+    #[test]
+    fn malformed_on_conflict_target_is_still_reported() {
+        for query in [
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT bogus DO NOTHING;",
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT ON t_pkey DO NOTHING;",
+        ] {
+            assert!(
+                !sql_editor_diagnostics(query).is_empty(),
+                "{query:?} reported no diagnostic"
+            );
+            assert!(
+                matches!(mask_unparsed_clauses(query), Cow::Borrowed(_)),
+                "{query:?} was masked"
+            );
+        }
+    }
+
+    #[test]
+    fn escape_strings_with_backslash_quotes_stay_one_literal() {
+        let queries = [
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT (a) WHERE a <> E'it\\'s do' DO NOTHING;",
+            "INSERT INTO t (a) VALUES (E'x\\' on conflict') ON CONFLICT (a) DO NOTHING;",
+        ];
+
+        for query in queries {
+            let diagnostics = sql_editor_diagnostics(query);
+            assert!(diagnostics.is_empty(), "{query:?} produced {diagnostics:?}");
+        }
+
+        assert!(matches!(
+            mask_unparsed_clauses("SELECT E'\\' on commit drop' FROM t"),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn backslash_in_a_standard_string_is_an_ordinary_character() {
+        let query = "SELECT 'C:\\' AS path FROM t GROUP BY ALL ORDER BY path";
+        assert_eq!(
+            mask_unparsed_clauses(query),
+            "SELECT 'C:\\' AS path FROM t GROUP BY 1   ORDER BY path"
+        );
+    }
+
+    #[test]
+    fn mask_on_conflict_target_preserves_length_and_newlines() {
+        let query = "INSERT INTO t (a) VALUES (1) ON CONFLICT (a,\nb) DO NOTHING";
+        let masked = mask_unparsed_clauses(query);
+
+        assert_eq!(masked.len(), query.len());
+        assert_eq!(
+            masked,
+            "INSERT INTO t (a) VALUES (1) ON CONFLICT    \n   DO NOTHING"
+        );
+    }
+
+    #[test]
+    fn mask_on_conflict_target_ignores_strings_and_comments() {
+        let queries = [
+            "SELECT 'on conflict (a) do nothing' FROM t",
+            "SELECT 1 -- on conflict (a) do nothing",
+            "SELECT \"on conflict (a) do\" FROM t",
         ];
 
         for query in queries {
@@ -2287,10 +2514,7 @@ END $$;"#;
     }
 
     #[test]
-    fn sql_variant_is_unaffected_by_service_delegation() {
-        // Sql keeps its own core heuristic and never consults the service,
-        // even when one is supplied and would otherwise classify this query
-        // as Destructive.
+    fn sql_service_rating_can_raise_the_shared_rating() {
         let service = DestructiveOnDropService;
 
         assert_eq!(
@@ -2299,8 +2523,65 @@ END $$;"#;
                 "SELECT * FROM t WHERE note = 'DROP'",
                 Some(&service),
             ),
-            ExecutionClassification::Read
+            ExecutionClassification::Destructive
         );
+    }
+
+    #[test]
+    fn sql_service_rating_cannot_lower_the_shared_rating() {
+        struct AlwaysRead;
+        impl LanguageService for AlwaysRead {
+            fn validate(&self, _query: &str) -> ValidationResult {
+                ValidationResult::Valid
+            }
+            fn detect_dangerous(&self, _query: &str) -> Option<DangerousQueryKind> {
+                None
+            }
+            fn classify_execution(&self, _query: &str) -> Option<ExecutionClassification> {
+                Some(ExecutionClassification::Read)
+            }
+        }
+
+        assert_eq!(
+            classify_query_for_language_with_service(
+                &QueryLanguage::Sql,
+                "DELETE FROM t",
+                Some(&AlwaysRead),
+            ),
+            ExecutionClassification::Write
+        );
+    }
+
+    #[test]
+    fn sql_without_a_rating_from_the_service_keeps_the_shared_rating() {
+        let service = NeverOverridesService;
+
+        for (query, expected) in [
+            ("SELECT * FROM t", ExecutionClassification::Read),
+            (
+                "SELECT * FROM t WHERE note = 'DROP'",
+                ExecutionClassification::Read,
+            ),
+            ("EXPLAIN SELECT 1", ExecutionClassification::Metadata),
+            ("INSERT INTO t VALUES (1)", ExecutionClassification::Write),
+            ("DROP TABLE t", ExecutionClassification::Destructive),
+            ("SELECT 1; SELECT 2", ExecutionClassification::Write),
+        ] {
+            assert_eq!(
+                classify_query_for_language_with_service(
+                    &QueryLanguage::Sql,
+                    query,
+                    Some(&service),
+                ),
+                expected,
+                "{query}"
+            );
+            assert_eq!(
+                classify_query_for_language_with_service(&QueryLanguage::Sql, query, None),
+                expected,
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -2778,6 +3059,36 @@ END $$;"#;
             );
             let titles = action_titles(&query, query.len());
             assert!(!titles.contains(&"Format statement".to_string()));
+        }
+
+        // ==================== Format command ====================
+
+        #[test]
+        fn sql_service_can_format_and_formats_like_the_code_action() {
+            assert!(SqlLanguageService.can_format());
+            assert_eq!(
+                SqlLanguageService.format("select id,name from   users where id=1"),
+                Some("SELECT\n  id,\n  name\nFROM\n  users\nWHERE\n  id = 1".to_string())
+            );
+        }
+
+        #[test]
+        fn sql_service_formats_an_already_formatted_statement_to_itself() {
+            let formatted = SqlLanguageService
+                .format("SELECT id FROM users")
+                .expect("SQL formats");
+            assert_eq!(SqlLanguageService.format(&formatted), Some(formatted));
+        }
+
+        #[test]
+        fn sql_service_does_not_format_blank_text() {
+            assert_eq!(SqlLanguageService.format("   \n"), None);
+        }
+
+        #[test]
+        fn a_service_without_a_formatter_cannot_format() {
+            assert!(!NeverOverridesService.can_format());
+            assert_eq!(NeverOverridesService.format("select 1"), None);
         }
 
         // ==================== No-action cases ====================

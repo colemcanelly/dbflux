@@ -277,6 +277,7 @@ macOS와 Linux에서 DBFlux를 터미널 밖(Finder, Dock, 데스크톱 항목)�
 | **Literal** | 직접 입력한 값입니다(기본값). |
 | **Environment Variable** | 이름으로 환경 변수를 읽습니다. |
 | **Dotenv File** | 사용자가 소유한 `.env` 파일에서 키 하나를 읽습니다. `path#KEY` 형식으로 입력합니다. |
+| **Secret File** | 사용자가 소유한 파일 전체 또는 JSON 파일의 키 하나를 읽습니다. `path` 또는 `path#json_key` 형식으로 입력합니다. |
 | **Secret Manager** | 시크릿 공급자(AWS Secrets Manager)에서 가져옵니다. |
 | **Parameter Store** | 파라미터 공급자(AWS SSM Parameter Store)에서 가져옵니다. |
 | **Auth Session Field** | 확인된 인증 프로필의 세션/자격 증명에서 필드를 가져옵니다. |
@@ -285,7 +286,9 @@ macOS와 Linux에서 DBFlux를 터미널 밖(Finder, Dock, 데스크톱 항목)�
 
 - Secret/Parameter 소스는 JSON 시크릿 내부의 **JSON 키**를 대상으로 할 수
   있으므로, 하나의 저장된 JSON 문서가 여러 필드를 공급할 수 있습니다.
-- 확인된 값은 재연결 때마다 다시 가져오지 않도록 **5분** 동안 캐시됩니다.
+- Secret Manager와 Parameter Store 참조에서 확인된 값은 재연결 때마다 다시
+  가져오지 않도록 **5분** 동안 캐시됩니다. 환경 변수, dotenv 파일, 시크릿 파일
+  값은 사용할 때마다 읽습니다.
 - 인증 공급자에 의해 지원되는 Secret/Parameter 소스는 연결에 **인증 프로필이
   필요**합니다(연결 전에 강제됩니다).
 - LocalStack 또는 VPC 엔드포인트에 연결하려면 AWS 인증 프로필에 **Endpoint
@@ -315,7 +318,8 @@ dotenv 파일은 다음 규칙을 지켜야 합니다. 그렇지 않으면 파�
 - 경로는 절대 경로이거나 `~/`로 시작합니다.
 - 최대 64 KiB, 1024개 항목의 UTF-8 일반 파일입니다(일반 파일을 가리키는 심볼릭
   링크는 따라갑니다).
-- Linux와 macOS에서는 소유자만 읽고 쓸 수 있어야 합니다(`chmod 600`).
+- Linux와 macOS에서는 소유자만 읽고 쓸 수 있어야 하며(`chmod 600`), 그
+  소유자는 DBFlux를 실행하는 사용자여야 합니다.
 - 각 줄은 빈 줄, `#` 주석, 또는 선택적인 `export` 접두사가 붙은 `KEY=value`입니다.
   값은 따옴표 없이(끝의 ` # comment`는 제거), 작은따옴표로(그대로 사용), 또는
   큰따옴표로(`\n`, `\t`, `\"`, `\\`, `\$`를 해석) 쓸 수 있습니다. 값은 한 줄이며
@@ -328,6 +332,7 @@ dotenv 파일은 다음 규칙을 지켜야 합니다. 그렇지 않으면 파�
 | 파일 없음 | `Dotenv file '~/prod.env' does not exist` |
 | 파일을 읽을 수 없음 | `Dotenv file '~/prod.env' cannot be read: permission denied` |
 | 다른 사용자에게 열린 파일 | `Dotenv file '~/prod.env' can be read or changed by other users (mode 644); restrict it with chmod 600` |
+| 다른 사용자 소유의 파일 | `Dotenv file '~/prod.env' is owned by another user; DBFlux only reads files owned by the user it runs as` |
 | 항목이 아닌 줄 | `Dotenv file '~/prod.env' has a malformed entry on line 4` |
 | 파일에 키가 없음 | `Key 'DB_PASSWORD' is not defined in dotenv file '~/prod.env'` |
 | 값이 빈 키 | `Key 'DB_PASSWORD' in dotenv file '~/prod.env' is empty` |
@@ -338,6 +343,98 @@ dotenv 파일은 다음 규칙을 지켜야 합니다. 그렇지 않으면 파�
 > **주의:** 데스크톱 런처는 셸이 아니라 세션의 환경으로 DBFlux를 시작합니다.
 > `~/.zshrc`나 `~/.bashrc`에서만 export한 변수는 애플리케이션 메뉴에서 시작한
 > DBFlux에 보이지 않습니다. dotenv 파일을 사용하거나 세션 환경에 변수를 설정하세요.
+
+### 시크릿 파일
+
+Secret File 소스는 sops-nix나 systemd 자격 증명이 프로비저닝한 시크릿처럼 다른
+도구가 기록한 파일을 읽습니다. DBFlux는 연결할 때마다 파일을 읽으므로,
+원자적 rename이나 심볼릭 링크 교체로 교체된 파일은 DBFlux를 재시작하지 않아도
+다음 연결에서 사용됩니다. 열린 연결에서 데이터베이스를 전환하면 비밀번호 필드만
+파일에서 다시 읽고, 파일 기반의 다른 필드는 연결할 때 확인된 값을 유지합니다. DBFlux는
+참조만 저장하고 파일 내용은 저장하지 않습니다:
+
+```json
+{"source": "file", "path": "~/.config/dbflux/db.json", "json_key": "password"}
+```
+
+| 필드 입력 | 값 |
+|-----------|----|
+| `/run/secrets/db_password` | 파일 전체에서 마지막 줄바꿈(`\n` 또는 `\r\n`) 정확히 하나를 제거한 값 |
+| `~/.config/dbflux/db.json#password` | JSON 객체의 최상위 `password` 필드. 문자열, 숫자 또는 불리언이어야 합니다 |
+
+입력은 마지막 `#`에서 나뉘며, 키 부분은 선택 사항입니다.
+
+시크릿 파일은 다음 규칙을 지켜야 하며, 그렇지 않으면 파일과 키 이름은 알려 주지만
+파일 내용은 절대 보여 주지 않는 오류와 함께 연결이 실패합니다:
+
+- 경로는 절대 경로이거나 `~/`로 시작합니다.
+- 최대 64 KiB의 UTF-8 일반 파일입니다(일반 파일을 가리키는 심볼릭 링크는
+  따라가며, 디렉터리와 FIFO는 거부합니다).
+- Linux와 macOS에서는 소유자만 읽거나 쓸 수 있어야 합니다. 그룹이나 다른
+  사용자의 읽기 또는 쓰기 비트가 있으면 거부하며, `0400`과 `0600` 모드는
+  동작합니다.
+- Linux와 macOS에서는 DBFlux를 실행하는 사용자가 소유한 파일이어야 합니다.
+  root를 포함한 다른 사용자 소유의 파일은 모드가 읽기를 허용해도 거부합니다.
+
+| 문제 | 오류 |
+|------|------|
+| 파일 없음 | `Secret file '/run/secrets/db_password' does not exist` |
+| 파일을 읽을 수 없음 | `Secret file '/run/secrets/db_password' cannot be read: permission denied` |
+| 디렉터리, FIFO 등 일반 파일이 아님 | `Secret file '/run/secrets/db_password' is not a regular file` |
+| 파일이 너무 큼 | `Secret file '/run/secrets/db_password' is larger than 64 KiB` |
+| 내용이 UTF-8이 아님 | `Secret file '/run/secrets/db_password' is not valid UTF-8` |
+| 다른 사용자에게 열린 파일 | `Secret file '/run/secrets/db_password' can be read or changed by other users (mode 440); restrict it with chmod 600` |
+| 다른 사용자 소유의 파일 | `Secret file '/run/secrets/db_password' is owned by another user; DBFlux only reads files owned by the user it runs as` |
+| 빈 파일 | `Secret file '/run/secrets/db_password' is empty` |
+| 키를 지정했지만 내용이 올바른 JSON이 아니거나 객체가 아님 | `Secret file '~/.config/dbflux/db.json' is not a valid JSON object, so key 'password' cannot be read` |
+| `#` 뒤의 키가 비어 있음 | `JSON key in secret file '~/.config/dbflux/db.json' is empty` |
+| 객체에 키가 없음 | `Key 'password' is not defined in secret file '~/.config/dbflux/db.json'` |
+| 키 값이 객체, 배열 또는 null | `Key 'password' in secret file '~/.config/dbflux/db.json' is not a string, number or boolean` |
+| 키 값이 빈 문자열 | `Key 'password' in secret file '~/.config/dbflux/db.json' is empty` |
+
+파일이 없거나 잠겨 있거나 접근이 거부되면 눈에 보이는 오류와 함께 연결이
+중단됩니다. DBFlux는 해당 필드에 대해 키링에 저장된 비밀번호로 대체하지 않습니다.
+
+#### sops-nix, secretspec, systemd 자격 증명의 파일
+
+DBFlux는 파일을 읽기만 합니다. 파일을 소유하고 복호화하는 것은 이 도구들이며,
+DBFlux는 이 도구들을 실행하지 않습니다.
+
+| 도구 | 설정할 내용 |
+|------|-------------|
+| sops-nix (NixOS 모듈) | 시크릿은 `/run/secrets/<name>`에 나타납니다. 기본적으로 root 소유이므로 시크릿의 `owner`를 사용자 계정으로 설정하세요. 기본값 `mode = "0400"`을 유지하세요. `0440`처럼 그룹이 읽을 수 있는 모드는 거부됩니다. |
+| sops-nix (Home Manager 모듈) | 시크릿은 `$XDG_RUNTIME_DIR/secrets.d`에 있고 `~/.config/sops-nix/secrets/`의 심볼릭 링크로 노출됩니다. 필드에 심볼릭 링크를 지정하세요. |
+| secretspec | 확인된 시크릿을 사용자가 소유한 `0600` 모드 파일에 기록하고 필드에 그 파일을 지정하세요. |
+| systemd 자격 증명 | 아래를 참고하세요. |
+
+`LoadCredential=`, `LoadCredentialEncrypted=`, `SetCredential=`은
+`$CREDENTIALS_DIRECTORY` 아래의 파일을 해당 유닛의 프로세스에만 노출합니다. 이
+디렉터리는 서비스 전용이므로, 그 유닛 밖에서 시작한 데스크톱 DBFlux는 읽을 수
+없으며 접근할 수 있다고 가정해서는 안 됩니다. 유닛 안에서 실행한 DBFlux(예:
+`LoadCredential=`을 지정한 `systemd-run --user` 임시 서비스)만
+`$CREDENTIALS_DIRECTORY/<name>`을 사용할 수 있습니다. DBFlux는 경로의 환경 변수를
+확장하지 않으므로 확장된 절대 경로를 입력하세요.
+
+---
+
+## 연결 번들 가져오기
+
+Connection Manager의 **Import connections**는 연결 번들 파일을 읽습니다. 번들에는
+훅과 값 참조가 들어 있을 수 있고, 둘 다 연결할 때 사용자의 머신에서 동작하므로
+가져오기 미리보기가 아무것도 저장하기 전에 이를 나열합니다.
+
+- **훅**은 연결별로 단계와 실행할 명령 및 인수(또는 스크립트나 Lua 소스)와 함께
+  나열됩니다. 스크립트나 Lua 코드가 파일에 있는 훅은 미리보기에 파일 내용이 아니라
+  파일 경로만 표시되므로, 훅을 활성화하기 전에 해당 파일을 열어 읽으세요.
+  번들의 훅은 번들 내용과 상관없이 항상 **비활성화된 상태**로 가져옵니다.
+  내용을 읽고 연결의 Hooks 탭에서 활성화하기 전에는 아무것도 실행되지 않습니다.
+- **값 참조**는 연결별로 채우는 필드, 소스(`env`, `file`, `dotenv`, `secret`,
+  `parameter`, `auth`, `literal`), 그리고 읽는 대상(변수, 파일 경로, dotenv 키 또는
+  공급자와 로케이터)과 함께 나열됩니다. 연결할 때 각 참조는 이 머신에서 읽히고,
+  비밀번호를 채우는 참조의 값은 연결이 사용하는 호스트로 전송되며, 번들이 호스트를
+  고정한 경우 미리보기에 그 호스트가 표시됩니다.
+
+신뢰할 수 있는 사람의 번들만 가져오고, 계속하기 전에 미리보기를 읽으세요.
 
 ---
 

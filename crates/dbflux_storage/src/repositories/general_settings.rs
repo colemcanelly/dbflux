@@ -4,7 +4,8 @@
 //! replacing the JSON blob previously stored in app_settings.
 
 use log::info;
-use rusqlite::{Connection, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Row, params};
 
 use crate::bootstrap::OwnedConnection;
 use crate::error::StorageError;
@@ -16,8 +17,20 @@ pub struct GeneralSettingsRepository {
 
 impl GeneralSettingsRepository {
     /// Creates a new repository instance.
-    pub fn new(conn: OwnedConnection) -> Self {
+    pub(crate) fn new(conn: OwnedConnection) -> Self {
         Self { conn }
+    }
+
+    /// Opens a repository over its own connection to the database at `path`,
+    /// for a caller that has no [`crate::StorageRuntime`] on its thread.
+    pub fn open_at(path: &std::path::Path) -> Result<Self, StorageError> {
+        let connection = crate::sqlite::open_database(path)?;
+
+        // The connection never leaves the thread that opened it.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let connection = std::sync::Arc::new(connection);
+
+        Ok(Self::new(connection))
     }
 
     /// Borrows the underlying connection.
@@ -43,8 +56,10 @@ impl GeneralSettingsRepository {
                        ui_font_family, ui_font_size, editor_font_family, editor_font_size,
                        grid_font_family, grid_font_size, toast_auto_dismiss_secs,
                        table_alias_completion, table_alias_use_as,
-                       grid_fk_labels,
-                       updated_at
+                       grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
+                       accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
+                       key_hints_enabled, key_hints_style, key_hints_delay_ms,
+                       key_hints_order, key_hints_scope, updated_at
                 FROM cfg_general_settings WHERE id = 1
                 "#,
             )
@@ -88,7 +103,18 @@ impl GeneralSettingsRepository {
                 table_alias_completion: row.get(30)?,
                 table_alias_use_as: row.get(31)?,
                 grid_fk_labels: row.get(32)?,
-                updated_at: row.get(33)?,
+                scrollbar_visibility: row.get(33)?,
+                workspace_inspector_width_px: read_inspector_width(row, 34)?,
+                accent_dark: row.get(35)?,
+                accent_light: row.get(36)?,
+                mcp_approval_notifications: row.get(37)?,
+                reduce_motion: row.get(38)?,
+                key_hints_enabled: row.get(39)?,
+                key_hints_style: row.get(40)?,
+                key_hints_delay_ms: row.get(41)?,
+                key_hints_order: row.get(42)?,
+                key_hints_scope: row.get(43)?,
+                updated_at: row.get(44)?,
             })
         });
 
@@ -120,9 +146,11 @@ impl GeneralSettingsRepository {
                     ui_font_family, ui_font_size, editor_font_family, editor_font_size,
                     grid_font_family, grid_font_size, toast_auto_dismiss_secs,
                     table_alias_completion, table_alias_use_as,
-                    grid_fk_labels,
-                    updated_at
-                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, datetime('now'))
+                    grid_fk_labels, scrollbar_visibility, workspace_inspector_width_px,
+                    accent_dark, accent_light, mcp_approval_notifications, reduce_motion,
+                    key_hints_enabled, key_hints_style, key_hints_delay_ms,
+                    key_hints_order, key_hints_scope, updated_at
+                ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     theme = excluded.theme,
                     restore_session_on_startup = excluded.restore_session_on_startup,
@@ -156,6 +184,17 @@ impl GeneralSettingsRepository {
                     table_alias_completion = excluded.table_alias_completion,
                     table_alias_use_as = excluded.table_alias_use_as,
                     grid_fk_labels = excluded.grid_fk_labels,
+                    scrollbar_visibility = excluded.scrollbar_visibility,
+                    workspace_inspector_width_px = excluded.workspace_inspector_width_px,
+                    accent_dark = excluded.accent_dark,
+                    accent_light = excluded.accent_light,
+                    mcp_approval_notifications = excluded.mcp_approval_notifications,
+                    reduce_motion = excluded.reduce_motion,
+                    key_hints_enabled = excluded.key_hints_enabled,
+                    key_hints_style = excluded.key_hints_style,
+                    key_hints_delay_ms = excluded.key_hints_delay_ms,
+                    key_hints_order = excluded.key_hints_order,
+                    key_hints_scope = excluded.key_hints_scope,
                     updated_at = datetime('now')
                 "#,
                 params![
@@ -191,6 +230,17 @@ impl GeneralSettingsRepository {
                     settings.table_alias_completion,
                     settings.table_alias_use_as,
                     settings.grid_fk_labels,
+                    settings.scrollbar_visibility,
+                    settings.workspace_inspector_width_px,
+                    settings.accent_dark,
+                    settings.accent_light,
+                    settings.mcp_approval_notifications,
+                    settings.reduce_motion,
+                    settings.key_hints_enabled,
+                    settings.key_hints_style,
+                    settings.key_hints_delay_ms,
+                    settings.key_hints_order,
+                    settings.key_hints_scope,
                 ],
             )
             .map_err(|source| StorageError::Sqlite {
@@ -201,6 +251,23 @@ impl GeneralSettingsRepository {
         info!("Upserted general settings");
         Ok(())
     }
+}
+
+/// Reads the inspector width without failing the whole row.
+///
+/// SQLite stores any type in a column, and a value written by hand or by an
+/// older build can be text or a blob. Only the width falls back in that case;
+/// the rest of the row still loads.
+fn read_inspector_width(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<f64>> {
+    Ok(match row.get_ref(index)? {
+        ValueRef::Null => None,
+        ValueRef::Integer(value) => Some(value as f64),
+        ValueRef::Real(value) => Some(value),
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok()),
+        ValueRef::Blob(_) => None,
+    })
 }
 
 /// DTO for general_settings table.
@@ -266,6 +333,39 @@ pub struct GeneralSettingsDto {
     /// Whether foreign-key grid cells resolve to the referenced row's label:
     /// 1 on, 0 off.
     pub grid_fk_labels: i32,
+    /// Serialized `ScrollbarVisibility` value: `"while_scrolling"`,
+    /// `"on_hover"` or `"always"`. Unknown values fall back to
+    /// `"while_scrolling"` at the loader layer.
+    pub scrollbar_visibility: String,
+    /// Width in pixels the row inspector was last resized to, or `None` to
+    /// open it at its default width.
+    pub workspace_inspector_width_px: Option<f64>,
+    /// The `#RRGGBB` accent picked for the Dark palette; `None` keeps the
+    /// palette's own accent.
+    pub accent_dark: Option<String>,
+    /// The `#RRGGBB` accent picked for the Light palette.
+    pub accent_light: Option<String>,
+    /// Whether a new pending MCP approval raises a notification (1) or not (0).
+    pub mcp_approval_notifications: i32,
+    /// Whether interface changes show instantly (1) or animate (0).
+    pub reduce_motion: i32,
+    /// Whether the key-hints popup shows while a key sequence is pending: 1 on, 0 off.
+    pub key_hints_enabled: i32,
+    /// Serialized `KeyHintStyleSetting` value: `"island"`, `"bar"` or
+    /// `"corner"`. Unknown values fall back to `"island"` at the loader
+    /// layer.
+    pub key_hints_style: String,
+    /// How long the key hints wait after the first pending key, in
+    /// milliseconds.
+    pub key_hints_delay_ms: i64,
+    /// Serialized `KeyHintOrderSetting` value: `"keymap"` or
+    /// `"alphabetical"`. Unknown values fall back to `"keymap"` at the
+    /// loader layer.
+    pub key_hints_order: String,
+    /// Serialized `KeyHintScopeSetting` value: `"leader_only"` or
+    /// `"any_pending"`. Unknown values fall back to `"leader_only"` at the
+    /// loader layer.
+    pub key_hints_scope: String,
     pub updated_at: String,
 }
 
@@ -286,6 +386,32 @@ mod tests {
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         path
+    }
+
+    #[test]
+    fn a_non_numeric_inspector_width_only_drops_the_width() {
+        let path = temp_db("width_text");
+        let conn = open_database(&path).expect("should open");
+        MigrationRegistry::new()
+            .run_all(&conn)
+            .expect("migration should run");
+        conn.execute(
+            "UPDATE cfg_general_settings SET theme = 'light', ui_font_size = 15.0, \
+             workspace_inspector_width_px = 'wide' WHERE id = 1",
+            [],
+        )
+        .expect("store text in the width column");
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let repo = GeneralSettingsRepository::new(Arc::new(conn));
+
+        let fetched = repo
+            .get()
+            .expect("a text width must not fail the row read")
+            .expect("the row exists");
+        assert_eq!(fetched.workspace_inspector_width_px, None);
+        assert_eq!(fetched.theme, "light", "other settings still load");
+        assert_eq!(fetched.ui_font_size, 15.0);
     }
 
     #[test]
@@ -333,6 +459,17 @@ mod tests {
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
+            scrollbar_visibility: "while_scrolling".to_string(),
+            workspace_inspector_width_px: None,
+            accent_dark: None,
+            accent_light: None,
+            mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -395,6 +532,17 @@ mod tests {
                 table_alias_completion: 1,
                 table_alias_use_as: 0,
                 grid_fk_labels: 0,
+                scrollbar_visibility: "while_scrolling".to_string(),
+                workspace_inspector_width_px: None,
+                accent_dark: None,
+                accent_light: None,
+                mcp_approval_notifications: 1,
+                reduce_motion: 0,
+                key_hints_enabled: 1,
+                key_hints_style: "island".to_string(),
+                key_hints_delay_ms: 200,
+                key_hints_order: "keymap".to_string(),
+                key_hints_scope: "leader_only".to_string(),
                 updated_at: String::new(),
             };
 
@@ -477,6 +625,17 @@ mod tests {
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
+            scrollbar_visibility: "while_scrolling".to_string(),
+            workspace_inspector_width_px: None,
+            accent_dark: None,
+            accent_light: None,
+            mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -577,6 +736,17 @@ mod tests {
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
+            scrollbar_visibility: "while_scrolling".to_string(),
+            workspace_inspector_width_px: None,
+            accent_dark: None,
+            accent_light: None,
+            mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -633,6 +803,17 @@ mod tests {
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
+            scrollbar_visibility: "while_scrolling".to_string(),
+            workspace_inspector_width_px: None,
+            accent_dark: None,
+            accent_light: None,
+            mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -721,6 +902,17 @@ mod tests {
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 0,
+            scrollbar_visibility: "while_scrolling".to_string(),
+            workspace_inspector_width_px: None,
+            accent_dark: None,
+            accent_light: None,
+            mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -799,6 +991,17 @@ mod tests {
             table_alias_completion: 1,
             table_alias_use_as: 0,
             grid_fk_labels: 1,
+            scrollbar_visibility: "while_scrolling".to_string(),
+            workspace_inspector_width_px: None,
+            accent_dark: None,
+            accent_light: None,
+            mcp_approval_notifications: 1,
+            reduce_motion: 0,
+            key_hints_enabled: 1,
+            key_hints_style: "island".to_string(),
+            key_hints_delay_ms: 200,
+            key_hints_order: "keymap".to_string(),
+            key_hints_scope: "leader_only".to_string(),
             updated_at: String::new(),
         };
 
@@ -806,6 +1009,131 @@ mod tests {
 
         let fetched = repo.get().expect("should get").expect("should exist");
         assert_eq!(fetched.grid_fk_labels, 1);
+        assert_eq!(fetched.scrollbar_visibility, "while_scrolling");
+
+        repo.upsert(&GeneralSettingsDto {
+            scrollbar_visibility: "always".to_string(),
+            ..dto
+        })
+        .expect("should upsert the scrollbar visibility");
+        let fetched = repo.get().expect("should get").expect("should exist");
+        assert_eq!(fetched.scrollbar_visibility, "always");
+        assert_eq!(fetched.grid_fk_labels, 1);
+
+        drop(repo);
+        std::fs::remove_file(&path).expect("remove the test database");
+    }
+
+    #[test]
+    fn key_hints_round_trip_with_non_default_values_in_every_column() {
+        let path = temp_db("key_hints_round_trip");
+        let conn = open_database(&path).expect("should open");
+        MigrationRegistry::new()
+            .run_all(&conn)
+            .expect("migration should run");
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let repo = GeneralSettingsRepository::new(Arc::new(conn));
+
+        let seeded = repo.get().expect("should get").expect("the row is seeded");
+        assert_eq!(seeded.key_hints_enabled, 1);
+        assert_eq!(seeded.key_hints_style, "island");
+        assert_eq!(seeded.key_hints_delay_ms, 200);
+        assert_eq!(seeded.key_hints_order, "keymap");
+        assert_eq!(seeded.key_hints_scope, "leader_only");
+
+        repo.upsert(&GeneralSettingsDto {
+            key_hints_enabled: 0,
+            key_hints_style: "corner".to_string(),
+            key_hints_delay_ms: 1500,
+            key_hints_order: "alphabetical".to_string(),
+            key_hints_scope: "any_pending".to_string(),
+            reduce_motion: 1,
+            mcp_approval_notifications: 0,
+            ..seeded.clone()
+        })
+        .expect("should upsert key hints");
+
+        let fetched = repo.get().expect("should get").expect("should exist");
+        assert_eq!(fetched.key_hints_enabled, 0);
+        assert_eq!(fetched.key_hints_style, "corner");
+        assert_eq!(fetched.key_hints_delay_ms, 1500);
+        assert_eq!(fetched.key_hints_order, "alphabetical");
+        assert_eq!(fetched.key_hints_scope, "any_pending");
+        assert_eq!(
+            fetched.reduce_motion, 1,
+            "reduce_motion keeps its own value"
+        );
+        assert_eq!(
+            fetched.mcp_approval_notifications, 0,
+            "mcp_approval_notifications keeps its own value"
+        );
+
+        drop(repo);
+        std::fs::remove_file(&path).expect("remove the test database");
+    }
+
+    #[test]
+    fn accent_colors_default_to_null_and_round_trip_per_theme() {
+        let path = temp_db("accent_colors");
+        let conn = open_database(&path).expect("should open");
+        MigrationRegistry::new()
+            .run_all(&conn)
+            .expect("migration should run");
+
+        #[allow(clippy::arc_with_non_send_sync)]
+        let repo = GeneralSettingsRepository::new(Arc::new(conn));
+
+        let seeded = repo.get().expect("should get").expect("the row is seeded");
+        assert_eq!(seeded.accent_dark, None);
+        assert_eq!(seeded.accent_light, None);
+        assert_eq!(seeded.mcp_approval_notifications, 1);
+        assert_eq!(seeded.reduce_motion, 0, "existing databases keep motion on");
+
+        repo.upsert(&GeneralSettingsDto {
+            reduce_motion: 1,
+            ..seeded.clone()
+        })
+        .expect("should upsert reduce motion on");
+        let reduced = repo.get().expect("should get").expect("should exist");
+        assert_eq!(reduced.reduce_motion, 1);
+        assert_eq!(
+            reduced.mcp_approval_notifications, 1,
+            "other toggles unchanged"
+        );
+
+        repo.upsert(&GeneralSettingsDto {
+            reduce_motion: 0,
+            ..seeded.clone()
+        })
+        .expect("should upsert reduce motion off");
+        let restored = repo.get().expect("should get").expect("should exist");
+        assert_eq!(restored.reduce_motion, 0);
+
+        repo.upsert(&GeneralSettingsDto {
+            mcp_approval_notifications: 0,
+            ..seeded.clone()
+        })
+        .expect("should upsert the notification toggle");
+        let toggled = repo.get().expect("should get").expect("should exist");
+        assert_eq!(toggled.mcp_approval_notifications, 0);
+
+        repo.upsert(&GeneralSettingsDto {
+            accent_dark: Some("#2F7D6D".to_string()),
+            ..seeded.clone()
+        })
+        .expect("should upsert the dark accent");
+        let fetched = repo.get().expect("should get").expect("should exist");
+        assert_eq!(fetched.accent_dark.as_deref(), Some("#2F7D6D"));
+        assert_eq!(fetched.accent_light, None, "Light keeps the palette accent");
+
+        repo.upsert(&GeneralSettingsDto {
+            accent_dark: None,
+            ..fetched
+        })
+        .expect("should clear the dark accent");
+        let cleared = repo.get().expect("should get").expect("should exist");
+        assert_eq!(cleared.accent_dark, None, "Reset stores NULL");
 
         drop(repo);
         std::fs::remove_file(&path).expect("remove the test database");

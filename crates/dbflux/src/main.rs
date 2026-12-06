@@ -1,23 +1,20 @@
 #![windows_subsystem = "windows"]
 #![recursion_limit = "256"]
 
-mod cli;
 #[cfg(unix)]
 mod shell_path;
 
-use dbflux_app::mcp_command::run_mcp_command;
 use dbflux_audit::AuditService;
+use dbflux_cli::{Cli, Dispatch, Parser};
 use dbflux_core::ShutdownPhase;
-use dbflux_core::observability::actions::{SYSTEM_SHUTDOWN, SYSTEM_STARTUP};
+use dbflux_core::observability::actions::{SYSTEM_SHUTDOWN, SYSTEM_STARTUP, SYSTEM_STARTUP_FAILED};
 use dbflux_core::observability::tracing_bridge::{
     BridgeConfig, BridgeHandle, FmtWriter, ShutdownError,
 };
 use dbflux_core::observability::{EventCategory, EventOutcome, EventRecord, EventSeverity};
 use dbflux_driver_ipc::shutdown_managed_hosts;
 use dbflux_ipc::{
-    APP_CONTROL_VERSION, framing, init_process_auth_tokens,
-    protocol::{AppControlRequest, AppControlResponse, IpcMessage, IpcResponse},
-    read_app_control_token, shutdown_managed_auth_provider_hosts,
+    init_process_auth_tokens, send_focus_request, shutdown_managed_auth_provider_hosts,
     shutdown_managed_secret_provider_hosts, socket_name,
 };
 use dbflux_ui::AppStateEntity;
@@ -34,11 +31,10 @@ use dbflux_ui_base::window_state::{self, WindowGeometry};
 use gpui::*;
 use gpui_component::Root;
 use interprocess::local_socket::{
-    Listener as IpcListener, ListenerNonblockingMode, ListenerOptions, Stream as IpcStream,
-    prelude::*,
+    Listener as IpcListener, ListenerNonblockingMode, ListenerOptions,
 };
 use log::info;
-use std::io::{self, Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,7 +131,7 @@ fn install_shutdown_signal_handlers() {
         if result != 0 {
             log::warn!(
                 "Failed to install {name} handler, graceful shutdown on {name} unavailable: {}",
-                io::Error::last_os_error()
+                std::io::Error::last_os_error()
             );
         }
     }
@@ -224,6 +220,55 @@ fn emit_system_startup(audit_service: &AuditService) {
     }
 }
 
+/// Reports a storage error that stops startup on stderr, in a native error
+/// dialog and in the audit log when it is still reachable, so the user
+/// learns why the window never opened.
+fn report_startup_failure(error: &dbflux_storage::error::StorageError) {
+    let message = format!("DBFlux could not start: {error}");
+    eprintln!("{message}\nCheck that the DBFlux data directory is accessible and not corrupted.");
+
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("DBFlux could not start")
+        .set_description(&message)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+
+    // After the dialog: opening the audit store can block on a locked or
+    // corrupted database, and the user must see the error first.
+    record_startup_failure(&message);
+}
+
+/// Records the startup failure in the audit log. An audit store that cannot
+/// be opened is reported on stderr and skipped, so it never replaces the
+/// original error.
+fn record_startup_failure(message: &str) {
+    let audit_service = match dbflux_storage::paths::dbflux_db_path()
+        .map_err(|error| error.to_string())
+        .and_then(|path| AuditService::new_sqlite(path).map_err(|error| error.to_string()))
+    {
+        Ok(service) => service,
+        Err(error) => {
+            eprintln!("DBFlux: the startup failure was not written to the audit log: {error}");
+            return;
+        }
+    };
+
+    let event = EventRecord::new(
+        dbflux_core::chrono::Utc::now().timestamp_millis(),
+        EventSeverity::Error,
+        EventCategory::System,
+        EventOutcome::Failure,
+    )
+    .with_typed_action(SYSTEM_STARTUP_FAILED)
+    .with_summary(message)
+    .with_actor_id("system");
+
+    if let Err(error) = audit_service.record(event) {
+        eprintln!("DBFlux: the startup failure was not written to the audit log: {error}");
+    }
+}
+
 /// Emits a system shutdown audit event via the provided audit service.
 fn emit_system_shutdown(audit_service: &AuditService) {
     let now_ms = dbflux_core::chrono::Utc::now().timestamp_millis();
@@ -261,49 +306,23 @@ fn install_default_crypto_provider() {
 }
 
 fn main() {
+    // Before any thread exists: the Vulkan loader reads its driver variables while it
+    // initialises, so the boot GPU's driver is selected by replacing this process with the same
+    // `argv` and one extra variable (see `odd/tasks/gpui-cold-start.md`, S4).
+    #[cfg(target_os = "linux")]
+    gpui_linux::select_vulkan_driver();
+
     install_panic_hook();
     install_default_crypto_provider();
 
-    let args: Vec<String> = std::env::args().collect();
-
-    if args.get(1).map(|s| s.as_str()) == Some("mcp") {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "the guard above requires `args[1]` to exist, so \
-                      `args.len() >= 2` and the `[2..]` slice is in range"
-        )]
-        let exit_code = run_mcp_command(&args[2..]);
-        std::process::exit(exit_code);
+    match Cli::parse().run() {
+        Dispatch::Exit(code) => std::process::exit(code),
+        Dispatch::RunGui => run_gui(),
     }
-
-    if args.get(1).map(|s| s.as_str()) == Some("--gui") {
-        run_gui();
-        return;
-    }
-
-    if args.len() == 1 {
-        if let Ok(name) = socket_name()
-            && let Ok(mut stream) = IpcStream::connect(name)
-            && send_focus_request(&mut stream, 1).is_ok()
-        {
-            return;
-        }
-
-        run_gui();
-        return;
-    }
-
-    std::process::exit(cli::run(&args));
 }
 
 fn bind_ipc_socket() -> Result<IpcListener, ()> {
-    let connect_name = socket_name().map_err(|e| {
-        eprintln!("Failed to create socket name: {}", e);
-    })?;
-
-    if let Ok(mut stream) = IpcStream::connect(connect_name)
-        && send_focus_request(&mut stream, 1).is_ok()
-    {
+    if send_focus_request().is_ok() {
         std::process::exit(0);
     }
 
@@ -321,42 +340,14 @@ fn bind_ipc_socket() -> Result<IpcListener, ()> {
         })
 }
 
-fn send_focus_request<S: Read + Write>(stream: &mut S, request_id: u64) -> io::Result<()> {
-    let auth_token = read_app_control_token()?;
-    let request = AppControlRequest::new(request_id, Some(auth_token), IpcMessage::Focus);
-    framing::send_msg(&mut *stream, &request)?;
-
-    let response: AppControlResponse = framing::recv_msg(&mut *stream)?;
-
-    if !response
-        .protocol_version
-        .is_compatible_with(APP_CONTROL_VERSION)
-    {
-        return Err(io::Error::other(
-            "incompatible app-control protocol version",
-        ));
-    }
-
-    if response.request_id != request_id {
-        return Err(io::Error::other("mismatched app-control response id"));
-    }
-
-    match response.body {
-        IpcResponse::Error { message } => Err(io::Error::other(message)),
-        _ => Ok(()),
-    }
-}
-
 /// Runs the GPUI application: tracing, IPC listener, main window, shutdown
 /// wiring. Process-global state lives in the module-level `Mutex<Option<_>>`
 /// holders.
 #[expect(
     clippy::unwrap_used,
-    clippy::expect_used,
     reason = "startup preserves the existing fail-fast behavior for poisoned \
-              process-global locks and failure to open the main window; bridge \
-              initialization runs under its guard, so panic-freedom is an \
-              assumption, not a mutex guarantee"
+              process-global locks; bridge initialization runs under its \
+              guard, so panic-freedom is an assumption, not a mutex guarantee"
 )]
 fn run_gui() {
     // Runs first: it sets PATH, which is only sound before any other thread
@@ -410,11 +401,8 @@ fn run_gui() {
 
         let app_state_inner = match AppStateEntity::new() {
             Ok(state) => state,
-            Err(e) => {
-                eprintln!(
-                    "DBFlux: failed to initialize storage — cannot open database: {e}\n\
-                     Check that ~/.local/share/dbflux is accessible and not corrupted."
-                );
+            Err(error) => {
+                report_startup_failure(&error);
                 cx.quit();
                 return;
             }
@@ -469,8 +457,13 @@ fn run_gui() {
         let font_settings =
             dbflux_ui_base::app_state_entity::resolve_font_settings(&general_settings, cx);
         dbflux_ui::theme::init_with_settings(theme_setting, style_setting, font_settings, cx);
+        cx.set_reduce_motion(general_settings.reduce_motion);
+        dbflux_ui_base::app_state_entity::publish_key_hint_settings(&app_state, cx);
 
         let channel = dbflux_core::ReleaseChannel::current();
+
+        // Names desktop notifications after this channel's build.
+        cx.set_app_identity(channel.app_id(), channel.display_name());
 
         // Open the window where the user left it, pushed back inside the work
         // area of the displays attached now. With nothing saved this is the
@@ -497,107 +490,122 @@ fn run_gui() {
         // AeroSpace, Spaces and Stage Manager.
         platform::apply_main_window_options(&mut main_window_options, 800.0, 600.0);
 
-        let window_handle = cx
-            .open_window(main_window_options, |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(app_state.clone(), window, cx));
-                workspace.update(cx, |workspace, cx| workspace.start_update_flow(cx));
+        let window_result = cx.open_window(main_window_options, |window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(app_state.clone(), window, cx));
+            workspace.update(cx, |workspace, cx| workspace.start_update_flow(cx));
 
-                // Publish a weak handle before the view is moved into `Root` so
-                // both shutdown entry points (window close and SIGINT/SIGTERM)
-                // can flush pending document edits.
-                *WORKSPACE_FOR_SHUTDOWN
+            // Publish a weak handle before the view is moved into `Root` so
+            // both shutdown entry points (window close and SIGINT/SIGTERM)
+            // can flush pending document edits.
+            *WORKSPACE_FOR_SHUTDOWN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(workspace.downgrade());
+
+            // The answer that quits in the active-query or the
+            // unsaved-changes prompt resumes the close it interrupted.
+            let app_state_for_quit = app_state.clone();
+            cx.subscribe(&workspace, move |_, _: &QuitConfirmed, cx| {
+                initiate_graceful_shutdown(&app_state_for_quit, cx);
+            })
+            .detach();
+
+            // The application menu bar. macOS draws it, and the menu it
+            // shows for the application name is empty until one is
+            // installed.
+            dbflux_ui::app_menu::install(cx, app_state.clone());
+
+            // The focused window is not always the workspace: the Settings
+            // window is a window of its own and propagates the commands it
+            // does not own. The application therefore answers the quit
+            // command, whichever window asked, by asking the workspace —
+            // and its running-query prompt — in the window that shows it.
+            let main_window = window.window_handle();
+            cx.on_action(move |action: &RunCommand, cx| {
+                if action.command.as_ref() != Command::Quit.action_id().as_ref() {
+                    cx.propagate();
+                    return;
+                }
+
+                let Some(workspace) = WORKSPACE_FOR_SHUTDOWN
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(workspace.downgrade());
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .and_then(|workspace| workspace.upgrade())
+                else {
+                    return;
+                };
 
-                // The answer that quits in the active-query or the
-                // unsaved-changes prompt resumes the close it interrupted.
-                let app_state_for_quit = app_state.clone();
-                cx.subscribe(&workspace, move |_, _: &QuitConfirmed, cx| {
-                    initiate_graceful_shutdown(&app_state_for_quit, cx);
+                let outcome = main_window.update(cx, |_root, window, cx| {
+                    // The question belongs to the window that shows it, so
+                    // bring that one to the front of whoever asked.
+                    window.activate_window();
+                    workspace.update(cx, |workspace, cx| {
+                        if workspace.request_quit(window, cx) {
+                            cx.emit(QuitConfirmed);
+                        }
+                    });
+                });
+
+                if let Err(error) = outcome {
+                    log::warn!("The quit request did not reach the main window: {error}");
+                }
+            });
+
+            IpcServer::start_with_listener(
+                listener,
+                workspace.clone(),
+                window.window_handle(),
+                auth_token,
+                #[cfg(feature = "telemetry")]
+                app_state.downgrade(),
+                cx,
+            );
+            info!("IPC server started");
+
+            dbflux_ui_base::ui_automation::install(window, cx);
+
+            // "Follow system" resolved against the app-level appearance
+            // before any window existed; the window's own appearance is
+            // the reliable source on Linux, so resolve once more here and
+            // again whenever the OS switches between light and dark.
+            if theme_setting == dbflux_core::ThemeSetting::System {
+                dbflux_ui::theme::apply_theme(theme_setting, style_setting, Some(window), cx);
+            }
+
+            let app_state_for_appearance = app_state.clone();
+            window
+                .observe_window_appearance(move |window, cx| {
+                    let settings = app_state_for_appearance.read(cx).general_settings();
+                    let (current_theme, current_style) = (settings.theme, settings.style);
+
+                    if current_theme == dbflux_core::ThemeSetting::System {
+                        dbflux_ui::theme::apply_theme(
+                            current_theme,
+                            current_style,
+                            Some(window),
+                            cx,
+                        );
+                    }
                 })
                 .detach();
 
-                // The application menu bar. macOS draws it, and the menu it
-                // shows for the application name is empty until one is
-                // installed.
-                dbflux_ui::app_menu::install(cx, app_state.clone());
+            cx.new(|cx| Root::new(workspace, window, cx))
+        });
 
-                // The focused window is not always the workspace: the Settings
-                // window is a window of its own and propagates the commands it
-                // does not own. The application therefore answers the quit
-                // command, whichever window asked, by asking the workspace —
-                // and its running-query prompt — in the window that shows it.
-                let main_window = window.window_handle();
-                cx.on_action(move |action: &RunCommand, cx| {
-                    if action.command.as_ref() != Command::Quit.action_id().as_ref() {
-                        cx.propagate();
-                        return;
-                    }
-
-                    let Some(workspace) = WORKSPACE_FOR_SHUTDOWN
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone()
-                        .and_then(|workspace| workspace.upgrade())
-                    else {
-                        return;
-                    };
-
-                    let outcome = main_window.update(cx, |_root, window, cx| {
-                        // The question belongs to the window that shows it, so
-                        // bring that one to the front of whoever asked.
-                        window.activate_window();
-                        workspace.update(cx, |workspace, cx| {
-                            if workspace.request_quit(window, cx) {
-                                cx.emit(QuitConfirmed);
-                            }
-                        });
-                    });
-
-                    if let Err(error) = outcome {
-                        log::warn!("The quit request did not reach the main window: {error}");
-                    }
-                });
-
-                IpcServer::start_with_listener(
-                    listener,
-                    workspace.clone(),
-                    window.window_handle(),
-                    auth_token,
-                    cx,
+        let window_handle = match window_result {
+            Ok(handle) => handle,
+            Err(error) => {
+                log::error!("Failed to open main window: {error:#}");
+                eprintln!(
+                    "DBFlux: failed to open the main window: {error:#}\n\
+                     If this mentions GPU adapters, check that a Vulkan driver works on this \
+                     system, for example with `vulkaninfo --summary`."
                 );
-                info!("IPC server started");
-
-                dbflux_ui_base::ui_automation::install(window, cx);
-
-                // "Follow system" resolved against the app-level appearance
-                // before any window existed; the window's own appearance is
-                // the reliable source on Linux, so resolve once more here and
-                // again whenever the OS switches between light and dark.
-                if theme_setting == dbflux_core::ThemeSetting::System {
-                    dbflux_ui::theme::apply_theme(theme_setting, style_setting, Some(window), cx);
-                }
-
-                let app_state_for_appearance = app_state.clone();
-                window
-                    .observe_window_appearance(move |window, cx| {
-                        let settings = app_state_for_appearance.read(cx).general_settings();
-                        let (current_theme, current_style) = (settings.theme, settings.style);
-
-                        if current_theme == dbflux_core::ThemeSetting::System {
-                            dbflux_ui::theme::apply_theme(
-                                current_theme,
-                                current_style,
-                                Some(window),
-                                cx,
-                            );
-                        }
-                    })
-                    .detach();
-
-                cx.new(|cx| Root::new(workspace, window, cx))
-            })
-            .expect("Failed to open main window");
+                shutdown_all_managed_hosts();
+                cx.quit();
+                return;
+            }
+        };
 
         *MAIN_WINDOW_FOR_SHUTDOWN
             .lock()

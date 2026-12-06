@@ -22,7 +22,8 @@ use dbflux_components::composites::wizard_progress_fraction;
 use dbflux_components::controls::{Button, Checkbox};
 use dbflux_components::icons::{AppIcon, DriverIconTone};
 use dbflux_components::primitives::{
-    Badge, BadgeTone, Chamfer, Icon, Spinner, Status, StatusIndicator, Text, environment_label,
+    Badge, Chamfer, Icon, Spinner, Status, StatusIndicator, Text, environment_badge_tone,
+    environment_label,
 };
 use dbflux_components::tokens::{
     ChamferCut, ChromeColors, MigrateRunMetrics, ModalMetrics, Spacing,
@@ -1119,7 +1120,7 @@ impl ConfirmRunPhase {
             .when_some(target_environment, |header, environment| {
                 header.child(Badge::new(
                     environment_label(environment),
-                    BadgeTone::for_environment(environment),
+                    environment_badge_tone(environment),
                 ))
             });
 
@@ -1263,19 +1264,12 @@ impl ConfirmRunPhase {
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
-        let spinner_frame = self
-            .run_started_at
-            .map(|started| {
-                (started.elapsed().as_millis() / u128::from(Spinner::INTERVAL_MS)) as usize
-            })
-            .unwrap_or_default();
-
         let marker = match status {
             TableRunStatus::Done => Icon::new(AppIcon::CircleCheck)
                 .size(MigrateRunMetrics::STATUS_ICON)
                 .color(theme.success)
                 .into_any_element(),
-            TableRunStatus::Running => Spinner::new(spinner_frame).into_any_element(),
+            TableRunStatus::Running => Spinner::live().into_any_element(),
             TableRunStatus::Pending => StatusIndicator::new(Status::Idle).into_any_element(),
         };
 
@@ -1454,6 +1448,7 @@ mod tests {
             type_name: Some("text".to_string()),
             nullable: true,
             is_primary_key: false,
+            kind: dbflux_core::ColumnKind::Unknown,
         }
     }
 

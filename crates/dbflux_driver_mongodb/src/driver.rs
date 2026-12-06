@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use bson::{Bson, Document, doc};
 use dbflux_core::secrecy::{ExposeSecret, SecretString};
+use dbflux_core::{decode_uri_component, split_uri_host_port, uri_host};
 
 use crate::language_service::MongoLanguageService;
 use dbflux_core::{
@@ -34,7 +35,7 @@ use dbflux_core::{
 };
 use dbflux_ssh::{OpenedSshTunnel, SshTunnel};
 use mongodb::action::Action;
-use mongodb::options::ClientOptions;
+use mongodb::options::{ClientOptions, UpdateModifications};
 use mongodb::sync::{Client, Database};
 use uuid::Uuid;
 
@@ -164,6 +165,7 @@ pub static MONGODB_METADATA: LazyLock<DriverMetadata> = LazyLock::new(|| DriverM
         supports_window_functions: false,
         supports_ctes: false,
         supports_explain: false,
+        supports_explain_analyze: false,
         max_query_parameters: 0,
         max_order_by_columns: 0,
         max_group_by_columns: 0,
@@ -447,7 +449,7 @@ impl DbDriver for MongoDriver {
         };
 
         let db_part = if !database.is_empty() {
-            format!("/{}", database)
+            format!("/{}", urlencoding::encode(database))
         } else {
             String::new()
         };
@@ -460,7 +462,11 @@ impl DbDriver for MongoDriver {
 
         Some(format!(
             "mongodb://{}{}:{}{}{}",
-            credentials, host, port, db_part, query
+            credentials,
+            uri_host(host),
+            port,
+            db_part,
+            query
         ))
     }
 
@@ -484,6 +490,10 @@ impl DbDriver for MongoDriver {
                     .unwrap_or_default()
                     .into_owned();
                 values.insert("user".to_string(), user);
+                let password = decode_uri_component(&credentials[colon + 1..]);
+                if !password.is_empty() {
+                    values.insert("password".to_string(), password);
+                }
             } else {
                 let user = urlencoding::decode(credentials)
                     .unwrap_or_default()
@@ -506,15 +516,11 @@ impl DbDriver for MongoDriver {
             (host_port_db, "")
         };
 
-        values.insert("database".to_string(), database.to_string());
+        values.insert("database".to_string(), decode_uri_component(database));
 
-        if let Some(colon) = host_port.rfind(':') {
-            values.insert("host".to_string(), host_port[..colon].to_string());
-            values.insert("port".to_string(), host_port[colon + 1..].to_string());
-        } else {
-            values.insert("host".to_string(), host_port.to_string());
-            values.insert("port".to_string(), "27017".to_string());
-        }
+        let (host, port) = split_uri_host_port(host_port);
+        values.insert("host".to_string(), host.to_string());
+        values.insert("port".to_string(), port.unwrap_or("27017").to_string());
 
         let mut found_auth_source = false;
         if let Some(query_str) = query {
@@ -1059,6 +1065,10 @@ fn parse_srv_uri(uri: &str) -> FormValues {
                 .unwrap_or_default()
                 .into_owned();
             values.insert("user".to_string(), user);
+            let password = decode_uri_component(&credentials[colon + 1..]);
+            if !password.is_empty() {
+                values.insert("password".to_string(), password);
+            }
         } else {
             let user = urlencoding::decode(credentials)
                 .unwrap_or_default()
@@ -1078,7 +1088,7 @@ fn parse_srv_uri(uri: &str) -> FormValues {
     if let Some(slash) = host_port_db.find('/') {
         values.insert(
             "database".to_string(),
-            host_port_db[slash + 1..].to_string(),
+            decode_uri_component(&host_port_db[slash + 1..]),
         );
     } else {
         values.insert("database".to_string(), String::new());
@@ -3348,12 +3358,12 @@ pub enum MongoOperation {
     },
     UpdateOne {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     UpdateMany {
         filter: Document,
-        update: Document,
+        update: UpdateModifications,
         upsert: bool,
     },
     DeleteOne {
@@ -3406,7 +3416,42 @@ pub fn json_array_to_bson_docs(val: &serde_json::Value) -> Result<Vec<Document>,
     arr.iter().map(json_to_bson_doc).collect()
 }
 
+/// Convert the update argument of `updateOne`/`updateMany`, which is either an
+/// update document or an aggregation pipeline (MongoDB 4.2+). `method` names the
+/// call in error messages.
+pub fn json_to_update_modifications(
+    val: &serde_json::Value,
+    method: &str,
+) -> Result<UpdateModifications, DbError> {
+    match val {
+        serde_json::Value::Object(_) => json_to_bson_doc(val).map(UpdateModifications::Document),
+        serde_json::Value::Array(stages) if stages.is_empty() => Err(DbError::query_failed(
+            format!("{method} requires at least one stage in the update pipeline"),
+        )),
+        serde_json::Value::Array(_) => {
+            json_array_to_bson_docs(val).map(UpdateModifications::Pipeline)
+        }
+        _ => Err(DbError::query_failed(format!(
+            "{method} requires an update document or pipeline"
+        ))),
+    }
+}
+
 fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
+    json_to_bson_in(val, false)
+}
+
+/// Whether a value stored under `key` is an `_id`, where a 24-character hex
+/// string is read as an ObjectId. Operators (`$in`, `$eq`, ...) inherit the
+/// context of the key they sit under.
+fn is_id_context(key: &str, parent_is_id: bool) -> bool {
+    key == "_id" || key.ends_with("._id") || (parent_is_id && key.starts_with('$'))
+}
+
+/// Converts JSON to BSON. A 24-character hex string becomes an ObjectId only
+/// in an `_id` context; anywhere else it stays a string, and an ObjectId is
+/// written explicitly as `ObjectId("...")` or `{"$oid": "..."}`.
+fn json_to_bson_in(val: &serde_json::Value, is_id: bool) -> Result<Bson, DbError> {
     match val {
         serde_json::Value::Null => Ok(Bson::Null),
         serde_json::Value::Bool(b) => Ok(Bson::Boolean(*b)),
@@ -3420,8 +3465,8 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             }
         }
         serde_json::Value::String(s) => {
-            // Check for ObjectId format (24 hex chars)
-            if s.len() == 24
+            if is_id
+                && s.len() == 24
                 && s.chars().all(|c| c.is_ascii_hexdigit())
                 && let Ok(oid) = bson::oid::ObjectId::parse_str(s)
             {
@@ -3430,7 +3475,10 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
             Ok(Bson::String(s.clone()))
         }
         serde_json::Value::Array(arr) => {
-            let bson_arr: Result<Vec<Bson>, _> = arr.iter().map(json_to_bson).collect();
+            let bson_arr: Result<Vec<Bson>, _> = arr
+                .iter()
+                .map(|item| json_to_bson_in(item, is_id))
+                .collect();
             Ok(Bson::Array(bson_arr?))
         }
         serde_json::Value::Object(obj) => {
@@ -3456,7 +3504,7 @@ fn json_to_bson(val: &serde_json::Value) -> Result<Bson, DbError> {
 
             let mut doc = Document::new();
             for (k, v) in obj {
-                doc.insert(k.clone(), json_to_bson(v)?);
+                doc.insert(k.clone(), json_to_bson_in(v, is_id_context(k, is_id))?);
             }
             Ok(Bson::Document(doc))
         }
@@ -4851,6 +4899,34 @@ mod tests {
         assert_eq!(values.get("user").map(String::as_str), Some(""));
         assert_eq!(values.get("database").map(String::as_str), Some("mydb"));
         assert_eq!(values.get("auth_database").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn parse_uri_handles_ipv6_hosts_encoded_databases_and_passwords() {
+        let driver = MongoDriver::new();
+
+        let parsed = driver
+            .parse_uri("mongodb://alice:p%40ss@[::1]:27017/my%20db")
+            .expect("IPv6 URI should parse");
+        assert_eq!(parsed.get("host").map(String::as_str), Some("::1"));
+        assert_eq!(parsed.get("port").map(String::as_str), Some("27017"));
+        assert_eq!(parsed.get("database").map(String::as_str), Some("my db"));
+        assert_eq!(parsed.get("user").map(String::as_str), Some("alice"));
+        assert_eq!(parsed.get("password").map(String::as_str), Some("p@ss"));
+
+        let without_port = driver
+            .parse_uri("mongodb://[2001:db8::7]/app")
+            .expect("IPv6 URI without port should parse");
+        assert_eq!(
+            without_port.get("host").map(String::as_str),
+            Some("2001:db8::7")
+        );
+        assert_eq!(without_port.get("port").map(String::as_str), Some("27017"));
+
+        let mut values = parsed.clone();
+        values.remove("password");
+        let built = driver.build_uri(&values, "p@ss").expect("URI should build");
+        assert_eq!(built, "mongodb://alice:p%40ss@[::1]:27017/my%20db");
     }
 
     #[test]

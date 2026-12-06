@@ -40,6 +40,10 @@ foco toma `Enter` y `Space` para sí.
 | `Ctrl+Shift+4`                                   | Enfocar tareas en segundo plano                                   |
 | `Ctrl+Shift+A` / `Cmd+Shift+A`                   | Abrir el visor de auditoría                                       |
 | `Ctrl+b` / `Cmd+b`                               | Alternar sidebar                                                  |
+| `F11` / `Ctrl+Cmd+F`                             | Alternar pantalla completa                                        |
+| `Ctrl+=` / `Cmd+=`                               | Agrandar el texto de la interfaz, el editor y la tabla de datos (también `Ctrl+Shift+=` y `Ctrl++`) |
+| `Ctrl+-` / `Cmd+-`                               | Achicar el texto de la interfaz, el editor y la tabla de datos    |
+| `Ctrl+0` / `Cmd+0`                               | Restablecer el texto de la interfaz, el editor y la tabla de datos a los tamaños predeterminados |
 | `Ctrl+m`                                         | Abrir el menú contextual de la pestaña                            |
 | `` Ctrl+` ``                                     | Mostrar u ocultar la consola acoplada bajo la tabla, colección o navegador clave-valor activo, cuando su conexión tiene una; en una pestaña de consola, devolver el teclado a su campo |
 | `Ctrl+,` / `Cmd+,`                               | Abrir la configuración                                            |
@@ -101,6 +105,8 @@ Cuando el árbol recibe el foco sin ninguna fila seleccionada, se vuelve a selec
 | `Ctrl+s` / `Cmd+s`             | Guardar query                            |
 | `Ctrl+Shift+s` / `Cmd+Shift+s` | Guardar archivo como                     |
 | `Ctrl+/` / `Cmd+/`             | Alternar comentario de línea             |
+| `Ctrl+Shift+f` / `Cmd+Option+l` | Formatear la selección, o el statement bajo el cursor |
+| `Ctrl+Alt+j` / `Cmd+j` | Insertar snippet (abre el selector de snippets) |
 | `Shift+F10`                    | Abrir el menú de acciones del panel      |
 | `Enter`                        | Enfocar / ejecutar                       |
 
@@ -121,6 +127,19 @@ búsqueda, `Tab` / `Shift+Tab` alternan entre el campo de consulta y el de
 reemplazo mientras el campo de reemplazo está visible; si no, mueven el foco
 entre paneles, igual que fuera del editor.
 
+Con un menú de sugerencias abierto, `Tab` escribe la sugerencia resaltada en
+lugar de la palabra que se está completando, y cada `Tab` / `Shift+Tab` siguiente
+la reemplaza por la siguiente / anterior, volviendo al principio o al final del
+menú. Una vez que `Tab` insertó una sugerencia, las flechas también actualizan el
+texto. `Enter`, o escribir cualquier otro carácter, conserva la sugerencia
+insertada y cierra el menú; `Escape` restaura la palabra escrita. Todo el ciclo
+es un único paso de deshacer.
+
+Mientras se completa un snippet y no hay un menú de sugerencias abierto, `Tab` /
+`Shift+Tab` pasan al campo siguiente / anterior del snippet en lugar de indentar.
+`Tab` en el último campo, o `Escape`, termina el snippet. Con un menú de
+sugerencias abierto, `Tab` sigue recorriendo sus sugerencias.
+
 La barra de acciones del borde izquierdo del editor también es un menú. `Shift+F10` abre el menú de **acciones
 del panel** desde el texto del editor, en cualquier modo de Vim y sin Vim.
 `Ctrl+k` mueve el foco a la barra de contexto de ejecución, donde `m` (o
@@ -128,8 +147,8 @@ del panel** desde el texto del editor, en cualquier modo de Vim y sin Vim.
 controles de conexión, así que su barra de contexto solo contiene un botón
 **Acciones**, que `Ctrl+k` enfoca y que se pulsa con `Enter`, `m` o un clic. El
 menú lista Ejecutar (Cancelar mientras corre una query), Ejecutar en
-una pestaña nueva, Guardar, Formatear, Historial de consultas, Explicar y
-Gráfico, cada una con su atajo cuando lo tiene. Muévete con `j` / `k` y elige con
+una pestaña nueva, Guardar, Formatear, Ir al error de la consulta (habilitado
+mientras hay un error marcado), Historial de consultas, Explicar y Gráfico, cada una con su atajo cuando lo tiene. Muévete con `j` / `k` y elige con
 `Enter`, como en cualquier [menú contextual](#menú-contextual); `Escape` lo
 cierra. Mientras la consulta tiene resultados, el menú sigue con la cabecera de
 resultados: Actualizar y el intervalo de actualización automática, Pestaña de
@@ -360,6 +379,17 @@ donde se cambian como cualquier otro atajo. Al grabar teclas que empiezan por
 la tecla líder se guarda la propia líder, mostrada como `Leader`, así que el
 atajo sigue a la tecla líder cuando esta cambia.
 
+**Pistas de teclas.** Un momento después de pulsar la tecla líder (200 ms por
+defecto), una pista lista las teclas que pueden seguir y el comando que ejecuta
+cada una, leídas del mapa de teclas vigente, así que los atajos que cambiaste
+aparecen tal como los dejaste. Mientras la pista está abierta, la espera de un
+segundo queda en pausa, así que permanece hasta que pulses la siguiente tecla;
+cualquier tecla que no continúe la secuencia la cierra. Desactívala, elige su
+estilo (Isla, Barra o Esquina), su retardo y su orden, o muéstrala para
+cualquier secuencia pendiente (como `d d` en la cuadrícula de resultados) en
+**Settings → Keybindings → Key hints**. Consulta
+[Configuración](SETTINGS.md#keybindings).
+
 **Editores de solo lectura** (definiciones de rutinas): aceptan los
 movimientos, `yy` y `y` con movimiento; `x`, `r`, `R`, `o`, `O`, `p`, `P`, `Ctrl+Shift+V`, `dd`, `cc`, `c` / `d` con movimiento, `c` en Visual y `u`
 no hacen nada. Borrar tampoco modifica el portapapeles.
@@ -409,6 +439,9 @@ no hacen nada. Borrar tampoco modifica el portapapeles.
 | `/`                                           | Enfocar búsqueda/filtro                    |
 | `x`                                           | Eliminar fila                              |
 | `r`                                           | Renombrar / editar                         |
+| `e` | Editar el valor del secreto seleccionado en el documento de AWS Secrets: recupera antes el valor si no está cargado (la recuperación se audita cuando la auditoría está activa; con la auditoría desactivada, o si falla la escritura de auditoría, puede completarse sin registro) y luego abre el editor; solo cuando se puede editar (texto sin formato, no gestionado por otro servicio, sin eliminación programada, en un almacén que acepta escrituras) |
+| `b` | Revertir el secreto seleccionado a su versión anterior más reciente en el documento de AWS Secrets (pregunta antes; solo en un almacén con etiquetas de etapa, para un secreto que no gestiona otro servicio ni tiene la eliminación programada) |
+| `m` → Abrir en una pestaña | Abre el secreto seleccionado del documento de AWS Secrets en su propia pestaña (también con el botón de expandir del panel de detalles y la opción Abrir en una pestaña del menú de la fila). En esa pestaña, `e`, `b`, `x` y `F5` actúan sobre su único secreto como en el listado. Una pestaña cuya región difiere de la de la conexión, o cuyo secreto fue eliminado, no inicia lecturas ni escrituras y explica por qué (un guardado ya en curso no se cancela y aún puede llegar a la región anterior). Editar valor (`e`) en el listado abre esa pestaña con el editor activo y recupera antes el valor si no está cargado (auditado cuando la auditoría está activa). |
 | `o`                                           | Añadir fila                                |
 | `y`                                           | Copiar fila                                |
 | `i`                                           | Alternar la vista de registro (una fila)   |
@@ -575,6 +608,16 @@ La tarea seleccionada se resalta mientras el panel tiene el foco; hacer clic en 
 
 **Cancelar tarea** solo se ofrece para el trabajo que se detiene al cancelarlo, como una consulta, una exportación o un escaneo de claves. Una escritura ya enviada al servidor, una lectura de clave o una única consulta de metadatos llega hasta el final y no muestra cancelar.
 
+Cada fila dice "destino · tipo": la conexión para la que corre la tarea y lo que hace, por ejemplo `prod-pg · Conectar` o `staging · Cambiar de base de datos: analytics`. Un drop nombra su objeto (`prod-pg · DROP TABLE users`), y una conexión probada antes de guardarla muestra el nombre escrito en el formulario. Una tarea sin conexión conserva su propia descripción.
+
+**Cancelando.** Cancelar una tarea no significa que se haya detenido. Una tarea cuyo worker debe confirmar muestra **Cancelando…** con el motivo "Cancelación solicitada. Esperando a que el trabajo confirme que se detuvo.", su botón de cancelar queda deshabilitado, y pasa a **Cancelada** solo cuando el trabajo realmente se detuvo; si termina o falla antes, muestra eso. Una tarea que se está cancelando sigue contando como trabajo en curso.
+
+**Cuando cancelar está deshabilitado.** Una tarea que no se puede detener sigue corriendo y dice por qué bajo su fila: una sentencia ya enviada al servidor ("La sentencia ya se envió al servidor y ya no se puede cancelar."), cambios aplicados sin transacción ("Los cambios se aplican sin transacción y ya no se pueden cancelar."), o un driver que no admite cancelar un comando en ejecución ("`<driver>` no admite cancelar un comando en ejecución."). Pulsar `c` sobre una tarea así no hace nada.
+
+**Etapas.** Una tarea formada por pasos, como una conexión con sus hooks, los muestra bajo la fila del padre como **En espera**, en curso, **Con error** o **Cancelada**. Cancelar al padre pide cancelar todas las etapas. Una etapa que no puede detenerse rechaza la petición, sigue en curso y mantiene al padre en cancelación hasta que termine. Una etapa registrada como pendiente que no había empezado muestra **No iniciada**. Una etapa con error muestra su error bajo su fila, y cualquier otra etapa muestra ahí su salida. Los hooks que la conexión aún no había alcanzado no tienen fila.
+
+La barra de estado muestra un chip **N cancelando** junto a los contadores de en curso y fallidas mientras alguna tarea se cancela; el encabezado del panel también las cuenta.
+
 ## Centro de notificaciones
 
 La campana del extremo derecho de la barra de título abre el centro de
@@ -647,6 +690,8 @@ foco y no se está editando ninguna celda.
 | `d d` / `Delete` | Borrar la fila |
 | `a a` / `Shift+a Shift+a` | Agregar / duplicar una fila |
 | `Ctrl+n` | Poner la celda en NULL |
+| `Ctrl+Shift+0` | Poner la celda en el valor por defecto de la columna (prepara la expresión por defecto) |
+| `Ctrl+Shift+I` | Alternar el editor en línea entre literal y expresión SQL, o abrirlo como expresión |
 | `u` / `Ctrl+z` / `Cmd+z` | Deshacer |
 | `Ctrl+r` / `Ctrl+Shift+z` / `Cmd+Shift+z` | Rehacer |
 | `e` | Expandir o contraer una columna anidada (grillas de documentos) |
@@ -851,6 +896,21 @@ Las teclas aparecen en el contexto Aprobaciones MCP de Settings > Keybindings.
 
 Las teclas aparecen en el contexto Migrate Wizard de Settings > Keybindings.
 
+## Asistente de importación
+
+En el paso de configuración, un cursor recorre las opciones que no toman foco por sí mismas: el desplegable Hoja de un libro importado (cuando tiene más de una hoja visible), el delimitador y la codificación CSV de un archivo importado y, luego, el modo de mapeo, la columna de destino y la columna de origen de cada tabla. `Tab` sigue llegando a los botones (**Use table**, **Apply mapping**, **Continue**).
+
+| Teclas | Acción |
+|--------|--------|
+| `j` / `k` | Mover el cursor a la opción siguiente / anterior |
+| `l` / `h` (o `Right` / `Left`) | En el delimitador o la codificación: elegir el siguiente / anterior y leer el archivo de nuevo |
+| `Enter` | En el delimitador o la codificación: elegir el siguiente. En la Hoja, un modo de mapeo, columna de destino o columna de origen: abrir su desplegable, que entonces usa `j` / `k` y `Enter` como en [Desplegables](#desplegables) |
+| `Escape` | En el campo de la tabla de destino o del texto NULL: salir del campo y devolver al diálogo las teclas anteriores. En un desplegable abierto: cerrar solo el desplegable y devolver las teclas al diálogo. En cualquier otro sitio: cerrar el asistente |
+
+En el paso de configuración de un script SQL, el cursor visita **Ante un error** y **Ejecutar en una sola transacción**: `l` / `h` y `Enter` en **Ante un error** eligen la otra opción, y `Enter` en la casilla de la transacción la alterna (se omite mientras "Continuar tras los errores" o una conexión sin transacciones la desactivan).
+
+Mientras un campo de texto o un desplegable abierto tiene el foco, estas teclas (incluido `Enter`) actúan sobre ese campo, no sobre el cursor. Aparecen en el contexto Import Wizard de Settings > Keybindings.
+
 ## Campos de texto
 
 | Teclas | Acción |
@@ -860,13 +920,16 @@ Las teclas aparecen en el contexto Migrate Wizard de Settings > Keybindings.
 | `Ctrl+Enter` / `Cmd+Enter` | Ejecutar la consulta |
 | `Ctrl+Shift+Enter` / `Cmd+Shift+Enter` | Ejecutar la consulta en una pestaña nueva |
 | `Ctrl+Shift+z` | Rehacer (Linux y Windows; macOS usa `Cmd+Shift+z`) |
+| `Ctrl+Insert` | Copiar la selección (Linux y Windows) |
+| `Shift+Insert` | Pegar (Linux y Windows) |
+| `Shift+Delete` | Cortar la selección, o borrar el carácter siguiente si no hay nada seleccionado (Linux y Windows). En un campo de contraseña borra la selección sin copiarla |
 
 Mientras escribes en un campo de texto fuera de un diálogo, como la búsqueda de
 la sidebar o la barra de contexto de ejecución, los atajos globales que llevan
-`Ctrl` o `Cmd` siguen funcionando: `Ctrl+Tab`, `Ctrl+1` .. `Ctrl+9`, `Ctrl+w`,
-`Ctrl+Shift+P` y los demás de [Global](#global-disponible-sin-importar-el-foco).
-Las teclas sin esos modificadores, incluidas `Tab`, `Escape`, `Enter` y las
-flechas, se quedan en el campo. Un atajo que el propio campo define, como
+`Ctrl` o `Cmd`, o que empiezan con una tecla de función como `F11`, siguen
+funcionando: `Ctrl+Tab`, `Ctrl+1` .. `Ctrl+9`, `Ctrl+w`, `Ctrl+Shift+P` y los
+demás de [Global](#global-disponible-sin-importar-el-foco). Las demás teclas,
+incluidas `Tab`, `Escape`, `Enter` y las flechas, se quedan en el campo. Un atajo que el propio campo define, como
 `Ctrl+a` o `Ctrl+c`, tiene prioridad sobre el global. Dentro de un diálogo, un
 menú, un desplegable o un selector, los atajos globales esperan a que se cierre.
 

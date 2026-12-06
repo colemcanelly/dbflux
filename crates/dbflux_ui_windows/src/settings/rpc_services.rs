@@ -132,12 +132,31 @@ fn service_form_rows(
     rows
 }
 
-fn service_row_max_col(row: ServiceFormRow) -> usize {
+pub(super) fn service_row_max_col(row: ServiceFormRow) -> usize {
     match row {
         ServiceFormRow::Arg(_) => 1,
         ServiceFormRow::Kind | ServiceFormRow::EnvKey(_) => 2,
         _ => 0,
     }
+}
+
+/// Why the services list was not written to storage.
+pub(super) enum ServicesSaveError {
+    /// The initial read failed, so the in-memory list is not the stored one.
+    LoadFailed,
+    Storage(dbflux_storage::error::StorageError),
+}
+
+/// The single gateway to `save_services` for this section.
+pub(super) fn save_services_unless_load_failed(
+    runtime: &StorageRuntime,
+    services: &[ServiceConfig],
+    load_failed: bool,
+) -> Result<(), ServicesSaveError> {
+    if load_failed {
+        return Err(ServicesSaveError::LoadFailed);
+    }
+    dbflux_app::config_loader::save_services(runtime, services).map_err(ServicesSaveError::Storage)
 }
 
 impl ServicesSection {
@@ -211,15 +230,62 @@ impl ServicesSection {
             || !self.svc_enabled
     }
 
-    pub(super) fn load_services(&mut self, runtime: &StorageRuntime) {
-        let config = match dbflux_app::config_loader::load_config(runtime) {
-            Ok(config) => config,
-            Err(error) => {
-                log::warn!("Failed to load RPC services: {error}");
-                return;
+    /// Loads the stored services. A failed read marks the section so no save
+    /// path writes the empty in-memory list over the stored services; the
+    /// caller reports the returned error once.
+    pub(super) fn load_services(
+        &mut self,
+        runtime: &StorageRuntime,
+    ) -> Result<(), dbflux_storage::error::StorageError> {
+        match dbflux_app::config_loader::load_config(runtime) {
+            Ok(config) => {
+                self.svc_services = config.services;
+                self.svc_load_failed = false;
+                Ok(())
             }
-        };
-        self.svc_services = config.services;
+            Err(error) => {
+                self.svc_load_failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Reports a refused save and returns `false` while the load has failed.
+    /// Checked before the in-memory list is edited so the form and the list
+    /// never drift from storage.
+    fn ensure_services_saveable(&self, cx: &mut Context<Self>) -> bool {
+        if !self.svc_load_failed {
+            return true;
+        }
+        report_error(
+            UserFacingError::new(
+                ErrorKind::Storage,
+                dbflux_i18n::t!("settings.rpc_services.error.save_blocked"),
+            ),
+            cx,
+        );
+        false
+    }
+
+    fn persist_services(&self, cx: &mut Context<Self>) -> bool {
+        let runtime = self.app_state.read(cx).storage_runtime();
+        match save_services_unless_load_failed(runtime, &self.svc_services, self.svc_load_failed) {
+            Ok(()) => true,
+            Err(ServicesSaveError::LoadFailed) => {
+                self.ensure_services_saveable(cx);
+                false
+            }
+            Err(ServicesSaveError::Storage(error)) => {
+                report_error(
+                    UserFacingError::new(
+                        ErrorKind::Storage,
+                        dbflux_i18n::t!("settings.rpc_services.error.save_failed", error = error),
+                    ),
+                    cx,
+                );
+                false
+            }
+        }
     }
 
     // --- Form lifecycle ---
@@ -308,6 +374,10 @@ impl ServicesSection {
     }
 
     pub(super) fn save_service(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ensure_services_saveable(cx) {
+            return;
+        }
+
         let socket_id = self.input_socket_id.read(cx).value().trim().to_string();
         if socket_id.is_empty() {
             let msg = dbflux_i18n::t!("settings.rpc_services.error.socket_id_required");
@@ -408,15 +478,7 @@ impl ServicesSection {
             self.svc_services.len() - 1
         };
 
-        let runtime = self.app_state.read(cx).storage_runtime();
-        if let Err(e) = dbflux_app::config_loader::save_services(runtime, &self.svc_services) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("settings.rpc_services.error.save_failed", error = e),
-                ),
-                cx,
-            );
+        if !self.persist_services(cx) {
             return;
         }
         Toast::info(dbflux_i18n::t!("settings.rpc_services.toast.saved"))
@@ -438,6 +500,10 @@ impl ServicesSection {
         let Some(idx) = self.pending_delete_svc_idx.take() else {
             return;
         };
+
+        if !self.ensure_services_saveable(cx) {
+            return;
+        }
 
         if idx >= self.svc_services.len() {
             return;
@@ -464,15 +530,7 @@ impl ServicesSection {
             }
         }
 
-        let runtime = self.app_state.read(cx).storage_runtime();
-        if let Err(e) = dbflux_app::config_loader::save_services(runtime, &self.svc_services) {
-            report_error(
-                UserFacingError::new(
-                    ErrorKind::Storage,
-                    dbflux_i18n::t!("settings.rpc_services.error.save_failed", error = e),
-                ),
-                cx,
-            );
+        if !self.persist_services(cx) {
             return;
         }
         Toast::info(dbflux_i18n::t!("settings.rpc_services.toast.deleted"))
@@ -687,10 +745,12 @@ impl ServicesSection {
             }
         }
 
-        if self.svc_form_cursor + 1 < rows.len() {
-            self.svc_form_cursor += 1;
-            self.svc_env_col = 0;
-        }
+        self.svc_form_cursor = if self.svc_form_cursor + 1 < rows.len() {
+            self.svc_form_cursor + 1
+        } else {
+            0
+        };
+        self.svc_env_col = 0;
     }
 
     pub(super) fn svc_tab_prev(&mut self) {
@@ -699,12 +759,14 @@ impl ServicesSection {
             return;
         }
 
-        if self.svc_form_cursor > 0 {
-            self.svc_form_cursor -= 1;
-            let rows = self.svc_form_rows();
-            if let Some(row) = rows.get(self.svc_form_cursor) {
-                self.svc_env_col = service_row_max_col(*row);
-            }
+        let rows = self.svc_form_rows();
+        self.svc_form_cursor = if self.svc_form_cursor > 0 {
+            self.svc_form_cursor - 1
+        } else {
+            rows.len().saturating_sub(1)
+        };
+        if let Some(row) = rows.get(self.svc_form_cursor) {
+            self.svc_env_col = service_row_max_col(*row);
         }
     }
 
@@ -939,7 +1001,7 @@ impl ServicesSection {
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(
+            .child(layout::scrolled_list_viewport(
                 div()
                     .id("services-list-scroll")
                     .flex_1()
@@ -952,7 +1014,8 @@ impl ServicesSection {
                         list.child(layout::master_list_empty(empty_services_message()))
                     })
                     .children(rows),
-            )
+                &self.svc_list_scroll_handle,
+            ))
     }
 
     /// Whether the keyboard cursor is on `row` (and on `column` of it).

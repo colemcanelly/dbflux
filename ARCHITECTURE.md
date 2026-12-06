@@ -20,7 +20,8 @@ Dependencies point downward. `dbflux_core` is the shared contract layer the rest
 ```mermaid
 flowchart TB
     subgraph Shell["Binary shell"]
-        bin["dbflux<br/>(main, CLI, single-instance IPC,<br/>mcp subcommand)"]
+        bin["dbflux<br/>(main, GUI bootstrap)"]
+        cli["dbflux_cli<br/>(clap parser, mcp subcommand,<br/>single-instance IPC client)"]
     end
 
     subgraph UI["Presentation — 6 UI crates"]
@@ -53,6 +54,7 @@ flowchart TB
         policy["ExecutionClassification,<br/>schema-alter classification"]
     end
 
+    bin --> cli --> app
     bin --> uithin --> app --> core
     drv --> core
     sup --> core
@@ -128,7 +130,10 @@ crates/
   dbflux/                   # Binary shell: main entry point, CLI, single-instance IPC
     src/
       main.rs               # Application entry point, logging, window bootstrap, IPC socket
-      cli.rs                # CLI arg parsing, single-instance IPC client
+  dbflux_cli/               # CLI (clap): argument parsing, headless commands, single-instance IPC client
+    src/lib.rs              # `Cli` parser and dispatch to the GUI or a command
+    src/commands/           # Subcommands (`mcp`, `mcp approvals`), gated by the `mcp` feature
+    src/launcher/           # Focus or open scripts in the running instance, spawn the GUI
   dbflux_components/        # Domain-free leaf: theme, tokens, icons, primitives, composites,
     src/                    # controls, typography, data_table, document_tree, tree_nav,
       theme.rs              # Theme definitions
@@ -295,7 +300,8 @@ crates/
         form_nav.rs         # FormGridNav<F> generic 2D grid navigation
         form_section.rs     # FormSection trait for keyboard navigation
         section_trait.rs    # SettingsSection trait
-        general.rs          # General settings (theme, safety toggles)
+        general.rs          # General settings (safety toggles, startup, refresh)
+        appearance_section.rs # Appearance page (theme, density, language, fonts)
         keybindings.rs      # Keybindings settings section
         auth_profiles_section.rs # Dynamic auth profile CRUD by provider form definition
         proxies.rs          # Proxy CRUD form with FormGridNav
@@ -364,7 +370,7 @@ crates/
       config_loader.rs       # SQLite-backed configuration persistence
       rpc_services/          # RPC service discovery/adaptation seam for runtime bootstrap (external_audit, ...)
       history_manager_sqlite.rs # SQLite-backed query history
-      mcp_command.rs         # MCP subcommand integration and arg parsing
+      mcp_command.rs         # Runs the MCP server and `mcp approvals` (args parsed by dbflux_cli)
       keymap/                # Keyboard system (pure domain types)
         mod.rs               # Re-exports Command/ContextId from dbflux_core::keymap_types
         focus.rs             # FocusTarget enum (pure domain)
@@ -556,10 +562,14 @@ crates/
       audit.rs              # AuditRepository with AuditEventDto
       *.rs                  # Other domain repositories
     src/legacy.rs           # JSON-to-SQLite import
+  dbflux_diagram/           # Domain-free diagram geometry (no GPUI)
+    src/layout/             # layered_left_right / compact_grid / radial over LayoutNode + LayoutEdge (edge weight)
+    src/routing.rs          # route_edge: axis-aligned edge routes between node rectangles
+    src/navigation/         # next_in_direction / spatial_order: keyboard selection between nodes
   dbflux_schema_viz/        # Schema visualization
     src/lib.rs              # Re-exports: graph, layout, dbml, sql modules, DbmlScope, SqlScope
     src/graph.rs            # SchemaGraph, TableNode, FkEdge
-    src/layout.rs           # Layout algorithms: LeftRight, Snowflake, Compact
+    src/layout.rs           # Table sizing + LeftRight, Snowflake, Compact, placed by dbflux_diagram
     src/dbml.rs             # DBML export (3 scopes: FocalTable, Subgraph, FullSchema)
     src/sql.rs              # SQL DDL export: CREATE TABLE + ALTER TABLE ADD CONSTRAINT (same 3 scopes)
   dbflux_test_support/       # Docker containers and fixtures for integration tests
@@ -574,7 +584,7 @@ crates/
 
 - App entry point: `crates/dbflux/src/main.rs` initializes logging, theme, and main GPUI window.
 - Global app state: `crates/dbflux_app/src/app_state.rs` (plain struct, no GPUI dependency) holds drivers, profiles, active connections, history, task manager, and secret store access.
-- CLI and single-instance: `crates/dbflux/src/cli.rs` parses arguments; `crates/dbflux_ui/src/ipc_server.rs` runs the app-control IPC server for `Focus` and `OpenScript` commands.
+- CLI and single-instance: `crates/dbflux_cli/` parses arguments; `crates/dbflux_ui/src/ipc_server.rs` runs the app-control IPC server for `Focus` and `OpenScript` commands.
 - Assets: `crates/dbflux_ui/src/assets.rs` implements GPUI's `AssetSource` to serve embedded SVG icons.
 - Workspace UI shell: `crates/dbflux_ui/src/ui/views/workspace/` wires panes (sidebar/dock, document area, bottom dock), command palette, and focus routing. Split across `mod.rs`, `actions.rs`, `dispatch.rs`, and `render.rs`. This module stays in `dbflux_ui`.
 
@@ -678,7 +688,8 @@ A right-rail builder composes SELECT/UPDATE/DELETE statements without writing SQ
 - **Document tree**: `crates/dbflux_components/src/components/document_tree/` hierarchical JSON/BSON viewer for document databases with keyboard navigation (j/k/h/l), search (Ctrl+F or /), collapsible nodes, and view modes (Keys Only, Keys+Preview, Full Values).
 - **Key-value view**: `crates/dbflux_ui_document/src/key_value/` Redis-specific document tab with per-type rendering (String, Hash, List, Set, SortedSet, Stream), pagination, mutations, and context menu. Integrates with the workspace via a `PaneHandle` constructed in `key_value/pane.rs`.
 - **Native console**: `crates/dbflux_ui_document/src/console/` is a command console for connections whose driver advertises `DriverCapabilities::NATIVE_CONSOLE`; `DriverMetadata::native_console()` derives its prompt and example from the query language. Commands run through `Connection::execute` (through the editor's `ExecutionSessionBinding` where the driver offers isolated sessions) after the driver's `LanguageService` validation and dangerous-command detection, carry the confirmed ceiling after a confirmation, emit the same `query_execute` audit rows as the editor and land in the shared query history. The editor row limit is sent only to drivers that advertise `DriverCapabilities::REQUEST_ROW_LIMIT`. Input completion reuses the editor's `QueryCompletionProvider`. The key-value document and the table and collection `DataDocument` dock it; `ConsoleDocument` (`console_document/`, `DocumentKey::Console`) hosts it in its own tab, opened from a database's sidebar menu.
-- **Schema visualization**: `crates/dbflux_schema_viz/` provides `SchemaGraph` (table nodes and FK edges), layout algorithms (LeftRight, Snowflake, Compact), DBML export, and SQL DDL export. Accessed via `SchemaVizDocument` in `crates/dbflux_ui_document/src/schema_viz/mod.rs` with toolbar dropdowns (Layout, Export), toast feedback, audit events, and cancellable background task loading. Integrates with the workspace via a `PaneHandle` constructed in `schema_viz/pane.rs`.
+- **Diagram canvas**: `crates/dbflux_diagram/` holds the domain-free geometry (layered, compact-grid and radial layouts over sized nodes and weighted edges, orthogonal edge routing, spatial keyboard navigation) and `crates/dbflux_components/src/diagram/` the GPUI canvas built on it (viewport pan/zoom/fit math, dot grid and transformed surface, edges drawn with a width, node card with header/body/footer slots). Node content and event handlers come from the consumer; the schema diagram is the consumer today.
+- **Schema visualization**: `crates/dbflux_schema_viz/` provides `SchemaGraph` (table nodes and FK edges), layout algorithms (LeftRight, Snowflake, Compact) that size the tables and delegate placement to `dbflux_diagram`, DBML export, and SQL DDL export. Accessed via `SchemaVizDocument` in `crates/dbflux_ui_document/src/schema_viz/mod.rs` with toolbar dropdowns (Layout, Export), toast feedback, audit events, and cancellable background task loading. Integrates with the workspace via a `PaneHandle` constructed in `schema_viz/pane.rs`.
 - Cell editor modal: `crates/dbflux_components/src/modals/cell_editor.rs` provides a modal editor for JSON columns and long/multiline text, with JSON validation and formatting.
 - Document preview modal: `crates/dbflux_components/src/modals/document_preview.rs` full-screen JSON document preview with an inline JSON editor.
 - Command palette: `crates/dbflux_ui/src/ui/overlays/command_palette.rs` fuzzy-search command palette for all app actions.
@@ -706,7 +717,7 @@ See `docs/DASHBOARDS.md` for the full reference (including instance metrics and 
 - Driver-owned child resources under collections/containers are published through generic `CollectionChildInfo` metadata. The sidebar must not infer driver-specific children from names, field types, or driver IDs.
 - Routines (functions, procedures, aggregates, window functions) appear as a per-schema "Routines" folder when the driver sets the `ROUTINES` capability and populates the `schema_routines` seam. The UI renders the folder generically; it does not special-case any driver.
 - Sidebar dock: `crates/dbflux_ui/src/ui/dock/sidebar_dock.rs` remains collapsible and resizable with ToggleSidebar (Ctrl+B), and manages transient reveal separately from the explicit collapse choice.
-- The connection tree walks one projection: `SchemaSnapshot::database_layout` (`crates/dbflux_core/src/schema/listing.rs`) says whether each database groups tables and views under schemas, lists its objects in one `ObjectFolder` (collections or measurements), or is a keyspace. The sidebar (`tree_builder/object_folder.rs`) builds each database's content from that description, and its context menu reads object facets and the same layout. The one category check left in the tree is the bucket list of an object-storage connection, which is fetched through its own path rather than read from a snapshot.
+- The connection tree walks one projection: `SchemaSnapshot::database_layout` (`crates/dbflux_core/src/schema/listing.rs`) says whether each database groups tables and views under schemas, lists its objects in one `ObjectFolder` (collections or measurements), or is a keyspace. The sidebar (`tree_builder/object_folder.rs`) builds each database's content from that description, and its context menu reads object facets and the same layout. Object kinds a driver shows at the connection root, such as S3 buckets, are not in the snapshot; they come from the driver's root sections (see Driver System).
 - `dbflux_ui_base::object_tree` provides a generic lazy hierarchy with one coordinator per `AppStateEntity`. Core/app boundaries fence session and target-slot application; sidebar and wizard adapters retain compatible IDs while keeping interaction state local to each consumer. This does not cover every sidebar-specific family.
 - Connection tree: `crates/dbflux_core/src/connection/tree.rs` models folders and connections as a tree structure; `tree_manager.rs` handles in-memory management.
 
@@ -732,6 +743,7 @@ See `docs/DASHBOARDS.md` for the full reference (including instance metrics and 
   - `EventStreamTarget` gives workspace/audit a generic identifier for driver-backed event streams.
   - `SourceContextSpec` lets drivers declare extra query-context controls without hardcoding driver names in `dbflux_ui`.
   - `ObjectStoreConnection` (`crates/dbflux_core/src/core/traits.rs`), reached via `Connection::object_store_api()`, is the object-storage seam (bucket/object listing, CRUD, presign, copy, versions); `CollectionPresentation::ObjectBrowser` and `PaneHandle::status_segments()` let the UI open and chrome object-storage documents without branching on driver ID.
+  - `RootSectionSource` (`crates/dbflux_core/src/connection/root_section/mod.rs`), reached via `Connection::root_section_source()` and gated by `DriverCapabilities::ROOT_SECTIONS`, declares the object kinds shown at the root of a connection in the sidebar. Each `RootSectionDef` carries a stable id, a label, an empty-state label, an optional folder `RootSectionPresentation`, the `RootItemPresentation` its items open in, whether activating the connection row opens the section, and its item actions. `list_items` returns `RootSectionPage`s of `RootSectionItem`s with a `next_page_token`. Node ids `SchemaNodeId::RootSection`, `RootSectionItem` and `RootSectionLoadMore` carry the section id, so a new object kind needs no `SchemaNodeKind` variant. One generic renderer (`crates/dbflux_ui_sidebar/src/root_sections/`) builds the folders, caches listings per profile and loads further pages on demand. A failed declaration fetch or first page shows a retry row and is never cached as empty. A section id must not contain `|`, because node ids embed it; the sidebar rejects and reports such a declaration. A section whose folder or item presentation needs `Connection::object_store_api` is hidden on a connection without one. The workspace routes activation by the declared presentation (`ObjectContainerTable` opens the containers table, `ObjectBrowser` the object browser). Labels are `LocalizedText`: an optional key from the host's i18n catalog plus a mandatory English fallback, resolved with `dbflux_i18n::try_translate`. Each `RootSectionAction` carries an `ExecutionClassification`: `Destructive`, `Admin` and `AdminDestructive` ask for confirmation, and every run, successful or not, records a `Governance` audit row. An action runs only on the connection it was requested on, and the profile's `MutationPolicy` gates every action above `Read`: `ReadOnly` refuses it, and so does `ApprovalRequired` until approval routing covers these actions. A successful action lists the section again and reloads the open document that shows it. External drivers reach the seam over driver RPC 1.9 (`RootSections`, `RootSectionItems`, `ExecuteRootSectionAction`). S3 is the reference implementation: one `buckets` section whose items open in the object browser, with a Delete bucket action classified `AdminDestructive`.
   - `TableViewFeatures` (`crates/dbflux_core/src/data/column_profile.rs`), reported by `Connection::table_view_features()`, gates a table's Columns and Partitions views, read estimate, sample profile and column picker. The data come from `table_profile`, `table_partitions`, `estimate_table_read` and `sample_table_profile`, and `TableBrowseRequest::columns` carries the projection. The UI (`crates/dbflux_ui_document/src/data_grid_panel/table_views.rs`) renders them with the shared `ColumnProfileView`, `PartitionListView`, `ColumnProjectionPicker` and `ReadEstimateBar` from `dbflux_components`. The Parquet document uses the same profile view, picker and estimate bar, and the CSV document uses the profile view.
   - If the UI needs new behavior, add a generic core abstraction first; do not add `if driver_id == ...` in `dbflux_ui` or app-facing workflow code.
 
@@ -770,9 +782,40 @@ See `docs/DASHBOARDS.md` for the full reference (including instance metrics and 
 - Failure policies: `Disconnect` (abort flow), `Warn` (continue with warning), `Ignore` (log only).
 - Settings UI: `crates/dbflux_ui_windows/src/settings/hooks.rs` for global definitions; `crates/dbflux_ui_windows/src/connection_manager/hooks_tab.rs` for per-profile phase bindings.
 
+### Background Tasks
+
+`TaskManager` (`crates/dbflux_core/src/core/task/`) is the single owner of every cancellable or long-running operation: queries, connect stages and hooks, schema loads, drops, exports and connection tests. The tasks panel and the status bar only read its snapshots; do not add a parallel "is this running" set or a separate cancel token next to it.
+
+- **Start**: build a `TaskRequest` (kind, description, optional `TaskTarget`, `target_label` for a connection not saved yet) and start it. `start_handle` returns a `TaskHandle` with the task id and the `CancelToken` the worker polls.
+- **Target claims**: a request built with `claims_target()` owns its target while it is `Running` or `Cancelling` (a connect owns the connection, a database switch or refresh owns the database). `try_start` refuses a second claiming task on that target whatever its kind, and `TaskManager::is_target_claimed` is what the sidebar spinners and retry guards read. There is no separate pending-operation set: a task that was asked to cancel but has not stopped keeps the target claimed, and a drop is refused while another drop for the same target is in flight.
+- **Dedup and replace**: `try_start` refuses with `TaskBusy` when a task of the same kind group (all hook phases are one group) is in flight for the same target, atomically with the registration. A `supersede_key` instead cancels the earlier task with that key. A `TestConnection` task is interactive and, like queries and exports, does not count toward the background task cap.
+- **Cancel policy**: `CancelPolicy::Immediate` settles the task as `Cancelled` when cancel is requested. `CancelPolicy::WorkerAcknowledged` moves it to `Cancelling`, and only the worker's `acknowledge_cancelled` makes it `Cancelled`.
+- **Cancel hook**: an optional `CancelHook` runs inside `request_cancel` (it must not block) and returns a `CancelOutcome`: `Stopped` (the work is already stopped), `Requested` (a stop was asked for; the worker confirms) or `NotSupported { reason }` (the task stays `Running` and the panel shows the reason, as for a driver that cannot cancel a running command).
+- **Point of no return**: a worker calls `enter_point_of_no_return(id, reason)` just before a step it cannot take back, such as sending DDL. From then on cancel is refused, and the panel disables it and shows the reason.
+- **Stages**: a `TaskRequest` with `parent` registers a child task; `pending()` registers it as `Pending` until `activate`. Cancelling the parent cancels its children, and children that never started end as `Skipped`, shown as "Not started".
+- **MCP executions**: while the window is open, the standalone `dbflux mcp` process registers every running tool call over app control (`crates/dbflux_ui/src/ipc_server/mcp_executions/`). The IPC loop owns one `TaskKind::McpTool` task per call (`MCP · select_data`), and its cancel hook asks the process to stop the call. The row reads `Cancelling` from the request until the process reports what the cancel did, even for a call it will refuse to stop: a cancel it refuses — a connection every request shares, a call past its point of no return, or a request it could not deliver — returns the row to `Running` with that reason while the call keeps running, and `Cancelled` is only for a call the process reports it ended before it sent anything. A call whose polls stop arriving is failed with that reason instead of staying listed as running. Registering is best effort: the row appears only when the open window accepts the registration, and a call short enough to finish before its registration lands has no row at all — the call runs the same either way.
+- **Rule**: under `WorkerAcknowledged` a task reads `Cancelled` only when its work stopped; while the work may still be running the status is `Cancelling` or `Running` with a reason, never `Cancelled`. `Immediate` is the legacy policy: it reads `Cancelled` at once and does not confirm that the work stopped, so use it only where the work is dropped or unobserved, or for tasks not yet migrated to `WorkerAcknowledged`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: stage registered with pending()
+    [*] --> Running: start / try_start
+    Pending --> Running: activate
+    Pending --> Skipped: parent cancelled
+    Running --> Completed
+    Running --> Failed
+    Running --> Cancelled: Immediate, or hook reports Stopped
+    Running --> Cancelling: WorkerAcknowledged, or hook reports Requested
+    Running --> Running: NotSupported or point of no return (cancel refused with a reason)
+    Cancelling --> Running: the work refuses the cancel, with the reason
+    Cancelling --> Cancelled: worker acknowledges
+    Cancelling --> Completed: work finished anyway
+    Cancelling --> Failed
+```
+
 ### Settings Window
 
-- Settings is organized into the following sections: General, Keybindings, Auth Profiles, Proxies, SSH Tunnels, Services, Hooks, Drivers, Audit, and About. MCP sections (trusted clients, roles, policies) are feature-gated under the `mcp` feature.
+- Settings is organized into the following sections: General, Appearance, Keybindings, Auth Profiles, Proxies, SSH Tunnels, Services, Hooks, Drivers, Audit, and About. MCP sections (trusted clients, roles, policies) are feature-gated under the `mcp` feature.
 - Sidebar uses `TreeNav` component with collapsible Network/Connection categories.
 - `UiStateStore` persists sidebar collapse state to `st_ui_state` table in `~/.local/share/dbflux/dbflux.db`.
 - Auth Profiles section is provider-driven (`DynAuthProvider::form_def`) and supports importing provider-discovered profiles (for AWS, from `~/.aws/config`).
@@ -782,7 +825,7 @@ See `docs/DASHBOARDS.md` for the full reference (including instance metrics and 
 ### IPC/RPC Integration
 
 - `crates/dbflux_ipc/` defines versioned app-control and driver RPC contracts, transport framing, cross-platform socket naming, and IPC auth tokens (`auth.rs`).
-- `crates/dbflux_ui/src/ipc_server.rs` (stays in `dbflux_ui`) runs the app-control IPC server for single-instance behavior (`Focus`, `OpenScript`). `crates/dbflux/src/cli.rs` acts as the IPC client when a second instance is launched.
+- `crates/dbflux_ui/src/ipc_server.rs` (stays in `dbflux_ui`) runs the app-control IPC server for single-instance behavior (`Focus`, `OpenScript`). `crates/dbflux_cli/` acts as the IPC client when a second instance is launched.
 - `crates/dbflux_core/src/config/app.rs` handles legacy config.json import only (deprecated).
 - `crates/dbflux_app/src/app_state.rs` probes each configured RPC service at startup (`Hello`) and registers it as an in-memory driver key `rpc:<socket_id>`.
 - `crates/dbflux_driver_ipc/src/driver.rs` implements `DbDriver` as an RPC proxy and only shuts down managed hosts that DBFlux spawned itself.
@@ -821,6 +864,7 @@ See `docs/DASHBOARDS.md` for the full reference (including instance metrics and 
 - `migrations/`: Trait-based migration system (`Migration` trait with `name()` and `run(&Transaction)`). `MigrationRegistry` holds all migrations and runs them in order, tracking completion in `sys_migrations`. Idempotent — checks `sys_migrations` before running.
 - `repositories/`: All domain repositories implement the `Repository` trait (`all()`, `find_by_id()`, `upsert()`, `delete()`). `AuditRepository` handles audit events with `AuditEventDto`.
 - `legacy.rs`: Imports legacy JSON files into SQLite on first startup (idempotent, tracked in `sys_legacy_imports`)
+- Boundary: only `dbflux_storage` talks to the internal `dbflux.db`, and it exposes no connection type. Other crates use `StorageRuntime` accessors and repositories (tests use `dbflux_storage::test_support`). `python3 scripts/lint.py storage-boundary` enforces it; code that reads a user's own SQLite file is listed in `scripts/storage_boundary_allowlist.txt`.
 
 **Legacy JSON import order**: Auth/proxy/SSH first, then connection profiles (FK dependency order). Import sources:
 - `profiles.json` → `cfg_connection_profiles` + child tables
@@ -899,7 +943,7 @@ The channel/branding model is a runtime seam: UI and app code read `ReleaseChann
   - Bucket discovery (`BucketsTableDocument` at the connection root) and per-level paginated object navigation (`ObjectBrowserDocument`), with an optional non-paginated tree mode
   - `ObjectStoreConnection` implementation covers upload, delete, recursive prefix/bucket delete (batched `DeleteObjects`), copy, presign, bucket details/versioning, and object versions
   - Full CRUD from the UI: upload, type-to-confirm recursive delete, folder/bucket creation with per-endpoint graceful degradation, rename (copy-then-delete), presigned URLs
-  - Every mutation audited under `EventCategory::ObjectStorage`; credentials and presigned URLs are never logged or persisted
+  - Every mutation made from the buckets table or the object browser is audited under `EventCategory::ObjectStorage` when auditing is enabled; a failed audit write is logged as a warning and the mutation still stands, with no fallback record; the sidebar Delete bucket action is a root section action and is audited under `EventCategory::Governance`. Credentials and presigned URLs are never logged or persisted
 - **AWS Secrets**: `crates/dbflux_driver_aws_secrets/` — `aws-sdk-secretsmanager` + `aws-sdk-ssm` driver (`DatabaseCategory::SecretStore`):
   - Exposes two stores through `Connection::secret_stores()` and the provider-neutral `SecretStoreSource` seam (`dbflux_core/src/connection/secret_store/`), gated by `DriverCapabilities::SECRET_STORE`; per-store `SecretStoreCapabilities` gate UI behavior
   - Listing (`ListSecrets`, `DescribeParameters`) never fetches values; Parameter Store paths are grouped client-side into direct entries and child paths
@@ -916,7 +960,7 @@ The channel/branding model is a runtime seam: UI and app code read `ReleaseChann
 - Tunnel infrastructure: `crates/dbflux_tunnel_core/` provides RAII `Tunnel` with `TunnelConnector` trait and `ForwardingConnection<R>` bidirectional forwarder.
 - Proxy tunneling: `crates/dbflux_proxy/` implements SOCKS5 and HTTP CONNECT proxy tunnels via `TunnelConnector`.
 - SSH tunneling: `crates/dbflux_ssh/src/lib.rs` implements SSH tunnel via `TunnelConnector`, all operations serialized to one thread for libssh2 safety.
-- Export: `crates/dbflux_export/` provides shape-based export (CSV, JSON pretty/compact, Text, Binary/Hex/Base64). Format availability is determined by `QueryResultShape`, not by driver. Each format has its own module (`binary.rs`, `csv.rs`, `json.rs`, `text.rs`). File-dialog availability is probed at runtime via `dbflux_ui_base/src/file_dialog.rs::is_native_file_dialog_available()` (on Linux: checks `PATH` for `xdg-desktop-portal`, `zenity`, `kdialog`); when no backend is available, exports fall back to `fallback_export_dir()` (`~/.local/share/dbflux/exports/`) with `unique_path_in()` deconfliction. A clipboard export path is also available as an alternative target.
+- Export: `crates/dbflux_export/` provides shape-based export (CSV, JSON pretty/compact, Text, Binary/Hex/Base64). Format availability is determined by `QueryResultShape`, not by driver. Each format has its own module (`binary.rs`, `csv.rs`, `json.rs`, `text.rs`). File-dialog availability is probed at runtime via `dbflux_ui_base/src/file_dialog.rs::is_native_file_dialog_available()` (on Linux: counts the XDG portal only when its `org.freedesktop.portal.Desktop` D-Bus session service file is present and an installed backend declares `org.freedesktop.impl.portal.FileChooser`, or finds `zenity` / `kdialog` on `PATH`); when no backend is available, exports fall back to `fallback_export_dir()` (`~/.local/share/dbflux/exports/`) with `unique_path_in()` deconfliction. A clipboard export path is also available as an alternative target.
 - Test support: `crates/dbflux_test_support/` provides Docker container management and fixtures for live integration tests across all drivers. DynamoDB Local is used only for integration tests and local validation; production usage targets remote AWS DynamoDB endpoints.
 - Icon system: `AppIcon` enum defined in `crates/dbflux_components/src/icons/mod.rs`; embedded SVG bytes and the `ALL_ICONS` list remain at `crates/dbflux_ui/src/ui/icons/mod.rs` (resources live under `crates/dbflux_ui/resources/`), loaded via `assets.rs`.
 - Platform detection: `crates/dbflux_ui_base/src/platform.rs` handles X11/Wayland differences with `is_x11()`, `apply_main_window_options()` for the main window, `floating_window_kind()` / `apply_window_options()` for the secondary windows, and the window min size hints. (Shim at `crates/dbflux_ui/src/platform.rs`.)
